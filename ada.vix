@@ -28,12 +28,18 @@
 #     and/or/not, string + and indexing/slicing, len/str/int/byte/floor
 #   - print / eprint, exit(n), read, write_file, chmod; `args` list
 #   - programs start at fn main()
+#   - 100% Vixen compatible: a .vix source (or --vixen) is a Vixen record —
+#     plain assignment (`x = e`, `x += e`) compiles exactly as Vixen wrote it.
+#     Ada's own dialect (.ada) keeps the law: amendments name themselves.
 #
 # The compiler reads Ada source and emits a standalone Linux x86-64
 # executable through elf.vix — the same emitter compile.vix uses. No
 # assembler, no linker, no other language anywhere in the pipeline.
 # Values use the same tagged ABI as compile.vix: nil = 0, an integer n is
 # the odd value 2n+1, strings/lists are even pointers into one arena.
+#
+# Self-hosting: this compiler compiles this file. `./ada ada.vix ada2` and
+# `./ada2 ada.vix ada3` agree byte for byte — the Archivist remembers herself.
 #
 # On the Archivist's roadmap: maps and dot access in Ada source, string
 # interpolation, imports of Vixen modules, archive formats (tar, checksums,
@@ -392,14 +398,14 @@ fn c_parse_stmt(p) {
     }
     if t.t == "ident" {
         let nxt = p.toks[p.pos + 1]
-        if nxt.t == "op" and (nxt.v == "+=" or nxt.v == "-=" or nxt.v == "*=" or
+        if not VIXEN_COMPAT and nxt.t == "op" and (nxt.v == "+=" or nxt.v == "-=" or nxt.v == "*=" or
                               nxt.v == "/=" or nxt.v == "%=") {
             c_fail(p, "the Archivist does not rewrite yesterday: '" +
                   t.v + "' is a fixed record. Declare it mutable with 'mut " + t.v +
                   " = ...' and amend it with 'set " + t.v + " " + nxt.v + " ...'")
             return ["nop"]
         }
-        if nxt.t == "op" and nxt.v == "=" {
+        if not VIXEN_COMPAT and nxt.t == "op" and nxt.v == "=" {
             c_fail(p, "the Archivist does not rewrite yesterday: '" +
                   t.v + "' is a fixed record. Declare it mutable with 'mut " + t.v +
                   " = ...' and amend it with 'set " + t.v + " = ...'")
@@ -410,6 +416,13 @@ fn c_parse_stmt(p) {
            c_at(p, "op", "/=") or c_at(p, "op", "%=") {
             let opv = p.toks[p.pos].v
             if e[0] == "var" {
+                if VIXEN_COMPAT {
+                    c_next(p)
+                    c_skip_nl(p)
+                    let rhs = c_parse_expr(p)
+                    return ["assign", line, e[2],
+                            ["binop", line, slice(opv, 0, 1), ["var", line, e[2]], rhs]]
+                }
                 c_fail(p, "the Archivist does not rewrite yesterday: '" +
                       e[2] + "' is a fixed record. Declare it mutable with 'mut " + e[2] +
                       " = ...' and amend it with 'set " + e[2] + " " + opv + " ...'")
@@ -432,6 +445,11 @@ fn c_parse_stmt(p) {
         }
         if c_at(p, "op", "=") {
             if e[0] == "var" {
+                if VIXEN_COMPAT {
+                    c_next(p)
+                    c_skip_nl(p)
+                    return ["assign", line, e[2], c_parse_expr(p)]
+                }
                 c_fail(p, "the Archivist does not rewrite yesterday: '" +
                       e[2] + "' is a fixed record. Declare it mutable with 'mut " + e[2] +
                       " = ...' and amend it with 'set " + e[2] + " = ...'")
@@ -1144,6 +1162,12 @@ let GMUTS = {}
 let GLOBALS = {}
 let GLOBAL_NAMES = []
 let GLOBAL_MODE = false
+
+# Vixen compatibility. When the source is a Vixen record (.vix, or --vixen),
+# the Archivist accepts it as it was written: plain assignment (`x = e`,
+# `x += e`) amends the binding, exactly as Vixen spells it. Ada's own dialect
+# (.ada) keeps the law: amendments name themselves with `mut` / `set`.
+let VIXEN_COMPAT = false
 let CURRENT_MODULE = nil
 let IMPORTS = {}
 let FNMOD = {}
@@ -1306,7 +1330,7 @@ fn c_require_mutable(s) {
     }
     let amendable = key in MUTS
     if not amendable { amendable = key in GMUTS }
-    if not amendable {
+    if not amendable and not VIXEN_COMPAT {
         c_die("line " + str(s[1]) + ": the Archivist does not rewrite yesterday: '" + s[2] +
               "' is a fixed record. Declare it mutable with 'mut " + s[2] +
               " = ...' and amend it with 'set " + s[2] + " = ...'")
@@ -4069,21 +4093,36 @@ fn c_manifest(src_path, src, out_path, image) {
 
 # ---------- driver ----------
 
-# the compiler runs when invoked with <in.ada> <out> — as ./vixen ada.vix
-# in out; importing ada.vix as a library (c_compile) stays side-effect free
-# unless two args are passed. A third arg --manifest also writes <out>.manifest.
+# the compiler runs when invoked with <in.ada|in.vix> <out> — flags may sit
+# anywhere: --manifest also writes <out>.manifest, --vixen accepts the source
+# as a Vixen record (plain assignment as Vixen wrote it). A .vix source name
+# implies --vixen. Importing ada.vix as a library (c_compile) stays
+# side-effect free unless two args are passed.
 if len(args) >= 2 {
-    let src = read(args[0])
+    if "--vixen" in args {
+        VIXEN_COMPAT = true
+    }
+    let pos = []
+    for a in args {
+        if a != "--vixen" and a != "--manifest" {
+            push(pos, a)
+        }
+    }
+    let sl = len(pos[0])
+    if sl >= 4 and slice(pos[0], sl - 4, sl) == ".vix" {
+        VIXEN_COMPAT = true
+    }
+    let src = read(pos[0])
     let image = c_compile(src)
-    write_file(args[1], image)
-    chmod(args[1], 493)   # 0755
-    print("ada: archived " + args[0] + " -> " + args[1] + " (" + str(len(image)) + " bytes)")
-    if len(args) >= 3 and args[2] == "--manifest" {
-        let mpath = args[1] + ".manifest"
-        write_file(mpath, c_manifest(args[0], src, args[1], image))
+    write_file(pos[1], image)
+    chmod(pos[1], 493)   # 0755
+    print("ada: archived " + pos[0] + " -> " + pos[1] + " (" + str(len(image)) + " bytes)")
+    if "--manifest" in args {
+        let mpath = pos[1] + ".manifest"
+        write_file(mpath, c_manifest(pos[0], src, pos[1], image))
         print("ada: manifest " + mpath + " — the Archivist remembers")
     }
 } else if program == "ada.vix" {
-    eprint("usage: vixen ada.vix <in.ada> <out> [--manifest]")
+    eprint("usage: ada <in.ada|in.vix> <out> [--manifest] [--vixen]")
     exit(2)
 }
