@@ -51,6 +51,8 @@ examples: ada
 	[ "$$(./build/fib)" = "6765" ]
 	./ada examples/ledger.ada build/ledger
 	./build/ledger | grep -q "ledger total: 6"
+	./ada examples/ffi.ada build/ffi
+	./build/ffi | grep -q "c says: 20 + 22 = 42"
 	@echo "ada: examples compiled and ran"
 
 clean:

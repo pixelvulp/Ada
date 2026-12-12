@@ -171,4 +171,75 @@ badp = ada.c_new_parser(ada.c_lex("fn main() {\n    let x = 1\n    x = 2\n}\n"))
 badprog = ada.c_parse_program(badp)
 assert(badp.err != nil, "ada vixen: the law returns when the flag is lowered")
 
+# ---------- the C boundary: extern declarations and raw memory ----------
+
+# a program without externs stays a static archive: no loader is summoned
+let stat_img = ada.c_compile("fn main() {\n    print(\"hi\")\n}\n")
+assert(not contains(stat_img, "/lib64/ld-linux-x86-64.so.2"),
+    "ada c: static programs summon no interpreter")
+
+# one extern declaration summons the dynamic loader
+let dyn_img = ada.c_compile("extern fn printf(f)\nfn main() {\n    printf(\"x\")\n}\n")
+assert(contains(dyn_img, "/lib64/ld-linux-x86-64.so.2"),
+    "ada c: externs summon the loader")
+
+# extern calls run: printf, malloc, raw memory, strings, getenv
+let cfi = compile_ada("cfi.ada", join([
+    "extern fn printf(fmt)",
+    "extern fn malloc(n)",
+    "extern fn free(p)",
+    "extern fn strlen(s)",
+    "extern fn getenv(name)",
+    "",
+    "fn main() {",
+    "    printf(cstr(\"c says: %ld + %ld = %ld\\n\"), 20, 22, 42)",
+    "    mut p = malloc(64)",
+    "    poke8(p, 72)",
+    "    poke8(p + 1, 33)",
+    "    poke8(p + 2, 10)",
+    "    printf(cstr(\"wrote into malloc'd memory: %s\"), read_cstr(p))",
+    "    if strlen(p) == 3 {",
+    "        printf(cstr(\"strlen agrees\\n\"))",
+    "    }",
+    "    free(p)",
+    "    let path = getenv(cstr(\"PATH\"))",
+    "    if path != 0 and strlen(path) > 0 {",
+    "        printf(cstr(\"PATH is set\\n\"))",
+    "    }",
+    "}"
+], "\n"))
+r = run(V + cfi + " " + TMP + "/cfi-bin")
+assert(r.code == 0, "ada c: extern program compiles")
+r = run(TMP + "/cfi-bin")
+assert(r.code == 0 and contains(r.out, "c says: 20 + 22 = 42"), "ada c: printf variadics run")
+assert(contains(r.out, "wrote into malloc'd memory: H!"), "ada c: malloc + poke8 + read_cstr run")
+assert(contains(r.out, "strlen agrees"), "ada c: strlen sees the raw buffer")
+assert(contains(r.out, "PATH is set"), "ada c: getenv hands back a C string")
+
+# the exit code still comes from main, on both the static and the C road
+let ex7 = compile_ada("ex7.ada", "fn main() {\n    return 7\n}\n")
+r = run(V + ex7 + " " + TMP + "/ex7-bin")
+assert(r.code == 0, "ada c: static exit compiles")
+r = run(TMP + "/ex7-bin")
+assert(r.code == 7, "ada c: static exit code kept")
+let ex7c = compile_ada("ex7c.ada", "extern fn printf(f)\nfn main() {\n    printf(\"\")\n    return 7\n}\n")
+r = run(V + ex7c + " " + TMP + "/ex7c-bin")
+assert(r.code == 0, "ada c: extern exit compiles")
+r = run(TMP + "/ex7c-bin")
+assert(r.code == 7, "ada c: extern exit code kept (libc flushes stdio)")
+
+# the register window is guarded at the declaration, not at the call
+let seven = compile_ada("seven.ada",
+    "extern fn printf(a,b,c,d,e,f,g)\nfn main() {\n    return 0\n}\n")
+r = run(V + seven + " " + TMP + "/seven-bin")
+assert(r.code == 1 and contains(r.err, "the C register window"),
+    "ada c: a 7-argument extern is refused at declaration")
+
+# an extern cannot shadow a builtin — the Archivist keeps those names
+let shadow = compile_ada("shadow.ada",
+    "extern fn print(x)\nfn main() {\n    return 0\n}\n")
+r = run(V + shadow + " " + TMP + "/shadow-bin")
+assert(r.code == 1 and (contains(r.err, "is a builtin") or contains(r.err, "expected a function name")),
+    "ada c: an extern cannot shadow a builtin")
+
 print("ada: all tests passed")
