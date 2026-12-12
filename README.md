@@ -53,8 +53,10 @@ all. Ada's own dialect (`.ada`) keeps the law below.
 
 3. **The Archivist keeps records.** Compile with `--manifest` and every
    artifact gets a sidecar: source path, a seal (hash) of the exact source
-   that produced it, the output size, and the keeper's motto. Build
-   reproducibly, know what you ran.
+   that produced it, the output size, and the keeper's motto — plus a
+   `seals:` section remembering every import (and import of imports) that
+   went into the build, each with its own hash. Build reproducibly, know
+   what you ran.
 
    ```
    $ ./ada ledger.ada ledger --manifest
@@ -117,6 +119,41 @@ Everything else — functions, lists, maps, strings, `for`/`in`, `while`,
 `and`/`or`/`not`, `print`, file I/O — is there, compiled to the same
 tagged-value ABI Vixen's compiler emits. Ada and Vixen are sibling compilers
 over one runtime shape; a value is a value.
+
+**String interpolation.** Inside any string a single `{` weaves an
+expression in — desugared to concatenation with `str(...)` at parse time,
+before a single instruction is emitted. There is no runtime cost:
+
+```ada
+print("total: {total}")          # total: 42
+print("m.a is {m.a}, next is {m.a + 1}")
+```
+
+The rules are Vixen's own, exactly: the inside is trimmed of surrounding
+whitespace, a literal brace is written `\{`, and an unmatched `{`, empty
+`{}`, or unparseable inside stays a literal `{` — interpolation never
+turns a string into an error. Because the rules match the Vixen
+interpreter's, a string weaves the same way whether Ada compiles it or
+Vixen runs it.
+
+## Archives
+
+A snapshot of yesterday can be a value. `archive(v)` seals a deep, frozen
+copy of a number, string, list or map — the original may change, the
+archive keeps what was:
+
+```ada
+let shelf = ["letters", "maps"]
+let yesterday = archive(shelf)
+push(shelf, "coins")            # today moves on
+yesterday[0]                    # "letters" — unchanged, all the way down
+```
+
+The seal refuses every road back into the past: indexing into it, writing
+a field, `push`, `pop` — each is refused at run time with a sentence, not
+a crash: *this list/map is an archive — a sealed record of yesterday does
+not change.* Reading is untouched: index it, slice it, take its `len`,
+iterate it, print it — an archive behaves like the value it remembers.
 
 ## The C boundary
 
@@ -201,21 +238,35 @@ only to wake her the first time; every build after that is Ada's own work.
   natively (dynamic linking through the GOT), with `cstr`/`read_cstr` and
   `peek8`/`poke8`/`peek64`/`poke64` for raw memory. Programs without
   externs stay static and byte-identical.
-- **String interpolation** — `"total: {total}"` at compile time.
-- **Archives** — snapshots of past states as first-class values, per the
-  charter.
-- **Manifest v1** — dependency seals: a manifest that remembers not just the
-  source but every record that went into the build.
+- ~~**String interpolation**~~ — **done.** `"total: {total}"` desugars to
+  concatenation at parse time — zero runtime cost, Vixen's exact rules,
+  `\{` for a literal brace.
+- ~~**Archives**~~ — **done.** `archive(v)` seals a deep snapshot as a
+  first-class value; the seal refuses every write with a sentence, reading
+  is untouched.
+- ~~**Manifest v1**~~ — **done.** `--manifest` adds a `seals:` section to
+  the sidecar: every import that went into the build, each with its own
+  hash, transitive imports included.
+- **Rendering values as text** — Vixen renders a list as `[1, 2]`, a map
+  as `{"x": 1}`, and bools as `true`/`false` inside `str()` and `print()`;
+  Ada prints containers directly but `str()` of a container and the
+  textual form of bools still need the printer's rendering captured into
+  strings.
+- **Floats, bitwise ops, function pointers** — the interpreter speaks
+  them; the compiler does not yet.
 
 ## Testing
 
 `make test` runs the suite on the vendored interpreter and drives every
 end-to-end check through `./ada` — the same binary you will use. The suite
 covers the lexer, the parser (including the three refusal cases), the seal
-hash, manifest writing, Vixen compatibility (plain assignment honored in
-`.vix`, the law holding in `.ada`), the C boundary (extern calls, raw
-memory, exit codes on both the static and dynamic roads, declaration-time
-refusals), and native compile-and-run of real programs.
+hash, manifest writing (including the v1 seals section), string
+interpolation (weaving, trimming, literal fallbacks, escapes), archives
+(snapshot isolation and all four seal refusals), Vixen compatibility
+(plain assignment honored in `.vix`, the law holding in `.ada`), the C
+boundary (extern calls, raw memory, exit codes on both the static and
+dynamic roads, declaration-time refusals), and native compile-and-run of
+real programs.
 
 ## License
 
