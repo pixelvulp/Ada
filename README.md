@@ -9,7 +9,9 @@ to replace C for the kind of programs you actually write: tools, scripts,
 compilers, everything Vixen can do and more. Her compiler compiles Ada source
 straight to **native x86-64 Linux ELF**, and she is **self-hosted**: `./ada`
 compiles her own compiler, byte-identical, with no other language in the loop
-after the one-time bootstrap. No C in the loop, no runtime, no dependencies.
+after the one-time bootstrap. No C in the loop, no runtime, no dependencies —
+and when a program must reach the world C built, `extern` speaks the C ABI
+natively (see [The C boundary](#the-c-boundary)).
 
 ```
 $ make
@@ -116,6 +118,61 @@ Everything else — functions, lists, maps, strings, `for`/`in`, `while`,
 tagged-value ABI Vixen's compiler emits. Ada and Vixen are sibling compilers
 over one runtime shape; a value is a value.
 
+## The C boundary
+
+Ada replaces C, but she does not wall it off: the whole world already speaks
+the C ABI. Declare an `extern` and Ada calls it natively — no wrappers, no
+bindings generator, no C in the build:
+
+```ada
+# ffi.ada — the Archivist speaks to C
+extern fn printf(fmt)
+extern fn malloc(n)
+extern fn strlen(s)
+extern fn getenv(name)
+extern "libm.so.6" fn sin(x)    # a soname pins the library
+
+fn main() {
+    printf(cstr("c says: %ld + %ld = %ld\n"), 20, 22, 42)
+    let p = malloc(64)
+    poke8(p, 72)
+    printf(cstr("wrote: %s\n"), read_cstr(p))
+    printf(cstr("PATH is %ld chars\n"), strlen(getenv(cstr("PATH"))))
+}
+```
+
+**Marshalling.** Ada's tagged values cross into C's world at the call:
+
+| Ada value                  | arrives in C as            |
+| -------------------------- | -------------------------- |
+| an integer (`2n+1` tagged) | a plain integer (`n`)      |
+| a string or list box       | its payload pointer        |
+| `nil`                      | `NULL`                     |
+| a C return value           | boxed back as an Ada int   |
+
+**Raw memory.** `cstr(s)` makes a NUL-terminated copy and hands you its
+address; `read_cstr(p)` reads a C string back as an Ada string;
+`peek8`/`poke8`/`peek64`/`poke64` read and write raw bytes at any address —
+malloc'd memory, mmap'd files, hardware buffers.
+
+**Static stays static.** A program without externs compiles exactly as
+before — one static ELF, byte-identical to the archives of yesterday. The
+first `extern` declaration summons the dynamic loader (`PT_INTERP`); calls
+then go through the GOT, five program headers instead of one. The Archivist
+does not change a record that was already correct.
+
+**The rules of the boundary:**
+
+- At most **6 arguments** — the C register window. A seventh is refused at
+  the declaration, not discovered at the call.
+- Scalar returns only: integers and pointers. No floats, no structs across
+  the line (yet).
+- An `extern` cannot shadow a builtin or an Ada function — the Archivist
+  keeps those names.
+- A program with externs exits through libc's `exit`, so stdio flushes; a
+  static program exits by syscall. Mixing raw `print` with buffered `printf`
+  in one program means the C output lands when libc flushes — at exit.
+
 ## Building
 
 ```sh
@@ -140,6 +197,10 @@ only to wake her the first time; every build after that is Ada's own work.
 - ~~**Self-hosting**~~ — **done.** `./ada ada.vix ada2` works, and `ada2`
   compiles `ada.vix` into a byte-identical `ada3`: the fixpoint holds, C is
   out of the story after the one-time bootstrap.
+- ~~**The C boundary**~~ — **done.** `extern` declarations call the C ABI
+  natively (dynamic linking through the GOT), with `cstr`/`read_cstr` and
+  `peek8`/`poke8`/`peek64`/`poke64` for raw memory. Programs without
+  externs stay static and byte-identical.
 - **String interpolation** — `"total: {total}"` at compile time.
 - **Archives** — snapshots of past states as first-class values, per the
   charter.
@@ -152,8 +213,9 @@ only to wake her the first time; every build after that is Ada's own work.
 end-to-end check through `./ada` — the same binary you will use. The suite
 covers the lexer, the parser (including the three refusal cases), the seal
 hash, manifest writing, Vixen compatibility (plain assignment honored in
-`.vix`, the law holding in `.ada`), and native compile-and-run of real
-programs.
+`.vix`, the law holding in `.ada`), the C boundary (extern calls, raw
+memory, exit codes on both the static and dynamic roads, declaration-time
+refusals), and native compile-and-run of real programs.
 
 ## License
 

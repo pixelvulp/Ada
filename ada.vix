@@ -61,7 +61,7 @@ fn c_die(msg) {
 let C_KEYWORDS = ["let", "mut", "set", "fn", "if", "elif", "else", "while",
                   "return", "print", "exit", "and", "or", "not", "for", "in",
                   "nil", "true", "false", "break", "continue",
-                  "import", "as"]
+                  "import", "as", "extern"]
 
 fn c_is_digit(ch) { return ch >= "0" and ch <= "9" }
 fn c_is_ident_start(ch) {
@@ -217,10 +217,31 @@ fn c_parse_program(p) {
     let fns = []
     let stmts = []
     let imports = []
+    let externs = []
     c_skip_nl(p)
     while c_peek(p).t != "eof" {
         if c_at(p, "kw", "fn") {
             push(fns, c_parse_fn(p))
+        } else if c_at(p, "kw", "extern") {
+            let line = c_next(p).line
+            let lib = "libc.so.6"
+            if c_peek(p).t == "str" { lib = c_next(p).v }
+            if c_expect(p, "kw", "fn", "'fn' — extern declares a C function: extern fn name(a, b)") {
+                let nt = c_peek(p)
+                if c_expect(p, "ident", nil, "a function name") {
+                    c_expect(p, "op", "(", "'(' after the function name")
+                    let nparams = 0
+                    if not c_at(p, "op", ")") {
+                        while true {
+                            if not c_expect(p, "ident", nil, "a parameter name") { break }
+                            nparams += 1
+                            if not c_eat(p, "op", ",") { break }
+                        }
+                    }
+                    c_expect(p, "op", ")", "a closing parenthesis after the parameters")
+                    push(externs, [line, nt.v, lib, nparams])
+                }
+            }
         } else if c_at(p, "kw", "import") {
             let line = c_next(p).line
             let pt = c_peek(p)
@@ -238,7 +259,7 @@ fn c_parse_program(p) {
         if p.err != nil { break }
         c_skip_nl(p)
     }
-    return ["prog", fns, stmts, imports]
+    return ["prog", fns, stmts, imports, externs]
 }
 
 fn c_parse_fn(p) {
@@ -781,34 +802,175 @@ fn c_patch() {
     DATA = c_join(DATA_PIECES)
     # data references: absolute addresses into the blob after the code.
     # The blob starts 8-byte aligned so pointers carry the even pointer tag.
-    let pad = (8 - ((elf.CODE_OFF + len(CODE)) % 8)) % 8
+    # With externs the program header table grows to five entries, so the
+    # code base moves; every absolute address follows it.
+    let coff = elf.CODE_OFF
+    if len(EXTERN_LIBS) > 0 { coff = elf.EHDR_SIZE + 5 * elf.PHDR_SIZE }
+    let pad = (8 - ((coff + len(CODE)) % 8)) % 8
     DATA_PAD = pad
+    let gap = 0
+    if len(EXTERN_LIBS) > 0 {
+        DYN_OFF = c_page_up(coff + len(CODE) + pad + len(DATA))
+        gap = DYN_OFF - (coff + len(CODE) + pad + len(DATA))
+        c_build_dyn(DYN_OFF)
+    }
     # splicing every fixup in one ordered pass keeps patching linear;
-    # emission is linear, so FIXUPS and DFIX are both sorted by offset
+    # emission is linear, so FIXUPS, DFIX and GFIX are all sorted by offset
     let pieces = []
     let pos = 0
     let i = 0
     let j = 0
-    while i < len(FIXUPS) or j < len(DFIX) {
+    let k = 0
+    while i < len(FIXUPS) or j < len(DFIX) or k < len(GFIX) {
         let fo = -1
         let doff = -1
+        let goff = -1
         if i < len(FIXUPS) { fo = FIXUPS[i][0] }
         if j < len(DFIX) { doff = DFIX[j][0] }
-        if doff == -1 or (fo != -1 and fo < doff) {
+        if k < len(GFIX) { goff = GFIX[k][0] }
+        if fo != -1 and (doff == -1 or fo < doff) and (goff == -1 or fo < goff) {
             push(pieces, slice(CODE, pos, fo))
             push(pieces, elf.u32(LABELS[FIXUPS[i][1]] - (fo + 4)))
             pos = fo + 4
             i += 1
-        } else {
+        } else if doff != -1 and (goff == -1 or doff < goff) {
             push(pieces, slice(CODE, pos, doff))
-            let addr = elf.BASE + elf.CODE_OFF + len(CODE) + pad + DATA_POS[DFIX[j][1]]
+            let addr = elf.BASE + coff + len(CODE) + pad + gap + DATA_POS[DFIX[j][1]]
             push(pieces, elf.u64(addr))
             pos = doff + 8
             j += 1
+        } else {
+            push(pieces, slice(CODE, pos, goff))
+            push(pieces, elf.u32(GOT_VADDR[GFIX[k][1]] - (elf.BASE + coff + goff + 4)))
+            pos = goff + 4
+            k += 1
         }
     }
     push(pieces, slice(CODE, pos, len(CODE)))
     CODE = c_join(pieces)
+}
+
+# ---------- the dynamic segment ----------
+#
+# A program with externs carries a second, read-write LOAD holding .interp,
+# .dynstr, .dynsym, .rela.dyn (one GLOB_DAT per called extern), a DT_HASH,
+# the GOT, and the PT_DYNAMIC table. The linker resolves every slot at load;
+# calls go straight through the GOT — no PLT, no lazy binding.
+
+fn c_align8(n) {
+    let r = n % 8
+    if r == 0 { return n }
+    return n + (8 - r)
+}
+
+fn c_page_up(n) {
+    let r = n % 4096
+    if r == 0 { return n }
+    return n + (4096 - r)
+}
+
+fn c_build_dyn(dyn_off) {
+    let interp = "/lib64/ld-linux-x86-64.so.2"
+    let syms = []
+    for s in EXTERN_USED { push(syms, s) }
+    let n = len(syms)
+    let dynstr = byte(0)
+    let strmap = {}
+    let libs = []
+    for s in syms {
+        let lib = EXTERN_LIBS[s]
+        if not (lib in strmap) {
+            strmap[lib] = len(dynstr)
+            dynstr += lib + byte(0)
+            push(libs, lib)
+        }
+    }
+    for s in syms {
+        strmap[s] = len(dynstr)
+        dynstr += s + byte(0)
+    }
+    let interp_sz = c_align8(len(interp) + 1)
+    let strbase = interp_sz
+    let symoff = c_align8(strbase + len(dynstr))
+    let relaoff = c_align8(symoff + 24 * (n + 1))
+    let hashoff = c_align8(relaoff + 24 * n)
+    let gotoff = c_align8(hashoff + 4 * (n + 4))
+    let dyntab = c_align8(gotoff + 8 * n)
+    let i = 0
+    while i < n {
+        GOT_VADDR[syms[i]] = elf.BASE + dyn_off + gotoff + 8 * i
+        i += 1
+    }
+    let blob = interp + byte(0)
+    while len(blob) < strbase { blob += byte(0) }
+    blob += dynstr
+    while len(blob) < symoff { blob += byte(0) }
+    blob += elf.u64(0) + elf.u64(0) + elf.u64(0)      # the null symbol
+    i = 0
+    while i < n {
+        blob += elf.u32(strmap[syms[i]]) + byte(18) + byte(0) + elf.u16(0) + elf.u64(0) + elf.u64(0)
+        i += 1
+    }
+    while len(blob) < relaoff { blob += byte(0) }
+    i = 0
+    while i < n {
+        blob += elf.u64(GOT_VADDR[syms[i]]) + elf.u64((i + 1) * 4294967296 + 6) + elf.u64(0)
+        i += 1
+    }
+    while len(blob) < hashoff { blob += byte(0) }
+    blob += elf.u32(1) + elf.u32(n + 1) + elf.u32(1)  # nbucket, nchain, bucket[0]
+    i = 0
+    while i <= n {
+        if i == 0 or i == n {
+            blob += elf.u32(0)
+        } else {
+            blob += elf.u32(i + 1)
+        }
+        i += 1
+    }
+    while len(blob) < gotoff { blob += byte(0) }
+    i = 0
+    while i < n {
+        blob += elf.u64(0)                            # the linker fills these
+        i += 1
+    }
+    while len(blob) < dyntab { blob += byte(0) }
+    for lib in libs {
+        blob += elf.u64(1) + elf.u64(strmap[lib])     # DT_NEEDED
+    }
+    blob += elf.u64(4) + elf.u64(elf.BASE + dyn_off + hashoff)
+    blob += elf.u64(5) + elf.u64(elf.BASE + dyn_off + strbase)
+    blob += elf.u64(6) + elf.u64(elf.BASE + dyn_off + symoff)
+    blob += elf.u64(10) + elf.u64(len(dynstr))
+    blob += elf.u64(11) + elf.u64(24)
+    blob += elf.u64(7) + elf.u64(elf.BASE + dyn_off + relaoff)
+    blob += elf.u64(8) + elf.u64(24 * n)
+    blob += elf.u64(9) + elf.u64(24)
+    blob += elf.u64(21) + elf.u64(0)                  # DT_DEBUG
+    blob += elf.u64(0) + elf.u64(0)                   # DT_NULL
+    DYN_IMAGE = blob
+    DYN_DYN_OFF = dyntab
+    DYN_DYN_SZ = len(blob) - dyntab
+}
+
+fn c_ehdr_ph(entry, phnum) {
+    let e = elf.u8(127) + elf.u8(69) + elf.u8(76) + elf.u8(70)
+    e += elf.u8(2) + elf.u8(1) + elf.u8(1) + elf.u8(0)
+    e += elf.u8(0) + elf.u8(0) + elf.u8(0) + elf.u8(0)
+    e += elf.u8(0) + elf.u8(0) + elf.u8(0) + elf.u8(0)
+    e += elf.u16(2) + elf.u16(62) + elf.u32(1)
+    e += elf.u64(entry)
+    e += elf.u64(elf.EHDR_SIZE)
+    e += elf.u64(0)
+    e += elf.u32(0)
+    e += elf.u16(elf.EHDR_SIZE) + elf.u16(elf.PHDR_SIZE) + elf.u16(phnum)
+    e += elf.u16(0) + elf.u16(0) + elf.u16(0)
+    return e
+}
+
+fn c_phdr(f) {
+    return elf.u32(f[0]) + elf.u32(f[1]) + elf.u64(f[2]) + elf.u64(f[3]) +
+           elf.u64(f[3]) + elf.u64(f[4]) + elf.u64(f[5]) + elf.u64(f[6])
 }
 fn c_new_label(prefix) {
     LCTR += 1
@@ -1168,6 +1330,33 @@ let GLOBAL_MODE = false
 # `x += e`) amends the binding, exactly as Vixen spells it. Ada's own dialect
 # (.ada) keeps the law: amendments name themselves with `mut` / `set`.
 let VIXEN_COMPAT = false
+
+# ---------- the C boundary ----------
+#
+# `extern fn name(a, b)` or `extern "libm.so.6" fn pow(a, b)` declares a C
+# function. Calls go through a GOT the dynamic linker fills at load time;
+# a program with externs is emitted as a dynamic executable (PT_INTERP,
+# PT_DYNAMIC, .dynsym/.rela.dyn/DT_HASH) linked against the named libraries.
+# A program without externs is byte-for-byte the static image Ada always
+# emitted. Marshalling at the boundary: an integer unboxes to its raw
+# int64, nil is NULL, any box hands over the address of its payload;
+# the C return value comes back as an integer. `cstr(s)` copies a string
+# NUL-terminated for C, `read_cstr(p)` reads one back, `peek8` / `poke8` /
+# `peek64` / `poke64` touch raw memory.
+let EXTERN_LIBS = {}
+let EXTERN_USED = {}
+let GFIX = []
+let GOT_VADDR = {}
+let DYN_IMAGE = ""
+let DYN_OFF = 0
+let DYN_DYN_OFF = 0
+let DYN_DYN_SZ = 0
+let BUILTIN_NAMES = ["print", "eprint", "write", "ewrite", "exit", "len",
+                     "slice", "push", "pop", "int", "str", "byte", "floor",
+                     "read", "write_file", "append_file", "chmod", "exists",
+                     "is_file", "is_dir", "pwd", "type", "ord", "chr",
+                     "apply", "globals", "repr", "float",
+                     "peek8", "poke8", "peek64", "poke64", "cstr", "read_cstr"]
 let CURRENT_MODULE = nil
 let IMPORTS = {}
 let FNMOD = {}
@@ -1242,13 +1431,37 @@ fn c_import_module(line, path, alias) {
         FNS[nm] = f
         FNMOD[nm] = alias
     }
+    for ex in prog[4] {
+        c_register_extern(ex[0], ex[1], ex[2], ex[3])
+    }
     IMPORTING = slice(IMPORTING, 0, len(IMPORTING) - 1)
+}
+
+fn c_register_extern(line, name, lib, nparams) {
+    if name in EXTERN_LIBS {
+        if EXTERN_LIBS[name] != lib {
+            c_die("line " + str(line) + ": extern '" + name + "' is declared with two libraries ('" +
+                  EXTERN_LIBS[name] + "' and '" + lib + "') — one name, one library")
+        }
+        return
+    }
+    if name in FNS {
+        c_die("line " + str(line) + ": '" + name + "' is already an Ada function — an extern cannot share its name")
+    }
+    if name in BUILTIN_NAMES {
+        c_die("line " + str(line) + ": '" + name + "' is a builtin — the Archivist keeps that name")
+    }
+    if nparams > 6 {
+        c_die("line " + str(line) + ": extern '" + name + "()' takes at most 6 arguments — the C register window, got " + str(nparams))
+    }
+    EXTERN_LIBS[name] = lib
 }
 
 fn c_slot(name) {
     if name in SLOTS { return SLOTS[name] }
     return nil
 }
+
 
 fn c_add_slot(name) {
     if GLOBAL_MODE {
@@ -1692,9 +1905,12 @@ fn c_gen_call(e) {
                "type": "rt_type", "ord": "rt_ord", "chr": "rt_chr",
                "exists": "rt_exists", "is_file": "rt_is_file", "is_dir": "rt_is_dir",
                "pop": "rt_pop",
-               "float": "rt_float", "repr": "rt_repr"}
+               "float": "rt_float", "repr": "rt_repr",
+               "peek8": "rt_peek8", "peek64": "rt_peek64",
+               "cstr": "rt_cstr", "read_cstr": "rt_read_cstr"}
     let two = {"push": "rt_push", "write_file": "rt_write_file", "chmod": "rt_chmod",
-               "apply": "rt_apply", "append_file": "rt_append_file"}
+               "apply": "rt_apply", "append_file": "rt_append_file",
+               "poke8": "rt_poke8", "poke64": "rt_poke64"}
     if name in one {
         if len(args) != 1 {
             c_die("line " + str(line) + ": " + name + "() takes 1 argument, got " + str(len(args)))
@@ -1722,8 +1938,12 @@ fn c_gen_call(e) {
         if mn in FNS { target = mn }
     }
     if not (target in FNS) {
+        if target in EXTERN_LIBS {
+            c_gen_extern_call(target, args, line)
+            return
+        }
         c_die("line " + str(line) + ": call to unknown function '" + name +
-              "' — compiled programs know the builtins: print eprint write ewrite exit len slice push pop int str byte floor read write_file append_file chmod exists is_file is_dir pwd type ord chr apply globals repr float")
+              "' — compiled programs know the builtins: print eprint write ewrite exit len slice push pop int str byte floor read write_file append_file chmod exists is_file is_dir pwd type ord chr apply globals repr float peek8 poke8 peek64 poke64 cstr read_cstr, and any extern fn you declare")
     }
     if len(args) != len(FNS[target][3]) {
         c_die("line " + str(line) + ": " + name + "() takes " +
@@ -1968,6 +2188,42 @@ fn c_gen_stmt(s) {
     c_die("cannot compile statement: " + kind)
 }
 
+# ---------- the C calling convention ----------
+#
+# A call to an extern goes through the GOT: `call [rip+slot]`. Arguments
+# cross the boundary in System V registers: an integer unboxes to its raw
+# int64, nil is NULL, a box hands over the address of its payload. The
+# return value comes back in rax and is boxed as an integer.
+
+fn c_gen_extern_call(name, args, line) {
+    if len(args) > 6 {
+        c_die("line " + str(line) + ": extern '" + name + "()' takes at most 6 arguments — the C register window, got " + str(len(args)))
+    }
+    EXTERN_USED[name] = 1
+    for a in args {
+        c_gen_expr(a)
+        c_emit(c_push(R_RAX))
+    }
+    let i = len(args) - 1
+    while i >= 0 {
+        let reg = C_ARG_REGS[i]
+        c_emit(c_pop(reg))
+        c_emit(c_rr(137, R_RDI, reg))
+        c_call("rt_untag_c")
+        c_emit(c_rr(137, reg, R_RAX))
+        i -= 1
+    }
+    c_emit(c_rr(137, R_RBX, R_RSP))       # mov rbx, rsp
+    c_emit(c_rm_imm(4, R_RSP, -16))       # and rsp, -16 — the C ABI wants it
+    c_emit(byte(176) + byte(0))           # mov al, 0 — no vector arguments
+    c_emit(byte(255) + byte(21))          # call [rip+rel32] — the GOT slot
+    push(GFIX, [c_code_pos(), name])
+    c_emit(elf.u32(0))
+    c_emit(c_rr(137, R_RSP, R_RBX))       # mov rsp, rbx
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))         # box the return as an integer
+}
+
 # ---------- functions ----------
 
 let FNS_NAME = ""
@@ -2076,6 +2332,143 @@ fn c_gen_runtime() {
     c_emit(elf.mov_r32_imm(7, 1))
     c_emit(c_mov_imm(R_RAX, 60))
     c_emit(elf.syscall())
+
+    # the C boundary helpers exist only in programs that speak to C:
+    # a static program carries the same bytes it always did
+    if len(EXTERN_LIBS) > 0 {
+    # rt_untag_c: rdi = tagged value -> rax = the raw C value
+    #   integer -> the number, nil -> NULL, a box -> the address of its payload
+    c_label("rt_untag_c")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let luc_even = c_new_label("untag_even_")
+    c_jcc(132, luc_even)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_ret())
+    c_label(luc_even)
+    c_emit(c_rr(133, R_RDI, R_RDI))
+    let luc_box = c_new_label("untag_box_")
+    c_jcc(132, luc_box)
+    c_emit(c_mem_rr(141, R_RAX, R_RDI, 16))
+    c_emit(c_ret())
+    c_label(luc_box)
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_ret())
+
+    # rt_peek8: rdi = tagged address -> tagged byte
+    c_label("rt_peek8")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lpk8 = c_new_label("peek8_int_")
+    c_jcc(133, lpk8)
+    c_rt_fail("peek8 wants a raw address — a number")
+    c_label(lpk8)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_load_zx8(R_RAX, R_RDI, 0))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+
+    # rt_poke8: rdi = tagged address, rsi = tagged byte
+    c_label("rt_poke8")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lpk8e = c_new_label("poke8_err_")
+    c_jcc(132, lpk8e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, lpk8e)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_rr(137, R_RDX, R_RSI))
+    c_emit(byte(136) + c_modrm(2, R_RDI, 0))   # mov [rdi], dl
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_ret())
+    c_label(lpk8e)
+    c_rt_fail("poke8 wants a raw address and a byte — two numbers")
+
+    # rt_peek64: rdi = tagged address -> tagged 64-bit value
+    c_label("rt_peek64")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lpk6 = c_new_label("peek64_int_")
+    c_jcc(133, lpk6)
+    c_rt_fail("peek64 wants a raw address — a number")
+    c_label(lpk6)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_mem_rr(139, R_RAX, R_RDI, 0))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+
+    # rt_poke64: rdi = tagged address, rsi = tagged 64-bit value
+    c_label("rt_poke64")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lpk6e = c_new_label("poke64_err_")
+    c_jcc(132, lpk6e)
+    c_emit(c_test_imm8(R_RSI, 1))
+    c_jcc(132, lpk6e)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_sar1(R_RSI))
+    c_emit(c_mem_rr(137, R_RSI, R_RDI, 0))
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_ret())
+    c_label(lpk6e)
+    c_rt_fail("poke64 wants a raw address and a number")
+
+    # rt_cstr: rdi = tagged string -> tagged char* (NUL-terminated copy)
+    c_label("rt_cstr")
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+    let lcs_e = c_new_label("cstr_err_")
+    c_jcc(133, lcs_e)
+    c_emit(c_mem_rr(139, R_R8, R_RDI, 8))
+    c_emit(c_mem_rr(141, R_R9, R_RDI, 16))
+    c_emit(c_rr(137, R_RDI, R_R8))
+    c_emit(c_rm_imm(0, R_RDI, 17))
+    c_call("rt_alloc")                     # preserves r8-r12
+    c_emit(c_rr(137, R_R10, R_RAX))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_rr(137, R_RSI, R_R9))
+    c_emit(c_rr(137, R_RCX, R_R8))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(byte(198) + c_modrm(0, R_RDI, 0) + byte(0))   # mov byte [rdi], 0
+    c_emit(c_mem_rr(141, R_RAX, R_R10, 16))
+    c_emit(c_shl1(R_RAX))
+    c_emit(c_rm_imm(1, R_RAX, 1))
+    c_emit(c_ret())
+    c_label(lcs_e)
+    c_rt_fail("cstr wants a string")
+
+    # rt_read_cstr: rdi = tagged char* -> tagged string
+    c_label("rt_read_cstr")
+    c_emit(c_test_imm8(R_RDI, 1))
+    let lrc_i = c_new_label("read_cstr_int_")
+    c_jcc(133, lrc_i)
+    c_rt_fail("read_cstr wants a raw address — a number")
+    c_label(lrc_i)
+    c_emit(c_sar1(R_RDI))
+    c_emit(c_rr(137, R_R9, R_RDI))
+    c_emit(c_mov_imm(R_RCX, 0))
+    let lrc_l = c_new_label("read_cstr_loop_")
+    c_label(lrc_l)
+    c_emit(c_load_zx8_midx(R_RAX, R_R9, R_RCX, 0))
+    c_emit(c_rr(133, R_RAX, R_RAX))
+    let lrc_d = c_new_label("read_cstr_done_")
+    c_jcc(132, lrc_d)
+    c_emit(c_rm_imm(0, R_RCX, 1))
+    c_jmp(lrc_l)
+    c_label(lrc_d)
+    c_emit(c_rr(137, R_R10, R_RCX))
+    c_emit(c_rr(137, R_RDI, R_R10))
+    c_emit(c_rm_imm(0, R_RDI, 17))
+    c_call("rt_alloc")                     # preserves r9, r10
+    c_emit(c_store_imm32(R_RAX, 0, 2))
+    c_emit(c_mem_rr(137, R_R10, R_RAX, 8))
+    c_emit(c_mem_rr(141, R_RDI, R_RAX, 16))
+    c_emit(c_rr(137, R_RSI, R_R9))
+    c_emit(c_rr(137, R_RCX, R_R10))
+    c_emit(c_cld())
+    c_emit(c_rep_movsb())
+    c_emit(byte(198) + c_modrm(0, R_RDI, 0) + byte(0))   # NUL tail
+    c_emit(c_ret())
+    }
 
     # rt_writestr: rdi = string struct, esi = fd
     c_label("rt_writestr")
@@ -3884,8 +4277,23 @@ fn c_gen_runtime() {
     # rt_exit: rdi = encoded exit code
     c_label("rt_exit")
     c_emit(c_sar1(R_RDI))
-    c_emit(c_mov_imm(R_RAX, 60))
-    c_emit(elf.syscall())
+    if len(EXTERN_LIBS) > 0 {
+        # a dynamic program exits through libc: atexit handlers run and
+        # stdio buffers (printf's, for one) reach their streams
+        EXTERN_USED["exit"] = 1
+        if not ("exit" in EXTERN_LIBS) {
+            EXTERN_LIBS["exit"] = "libc.so.6"
+        }
+        c_emit(c_rr(137, R_RBX, R_RSP))
+        c_emit(c_rm_imm(4, R_RSP, -16))
+        c_emit(byte(176) + byte(0))
+        c_emit(byte(255) + byte(21))
+        push(GFIX, [c_code_pos(), "exit"])
+        c_emit(elf.u32(0))
+    } else {
+        c_emit(c_mov_imm(R_RAX, 60))
+        c_emit(elf.syscall())
+    }
 }
 
 fn c_rt_bool_result() {
@@ -3898,6 +4306,16 @@ fn c_rt_bool_result() {
 # ---------- pipeline ----------
 
 fn c_compile(src) {
+    FNS = {}
+    FNMOD = {}
+    EXTERN_LIBS = {}
+    EXTERN_USED = {}
+    GFIX = []
+    GOT_VADDR = {}
+    DYN_IMAGE = ""
+    DYN_OFF = 0
+    DYN_DYN_OFF = 0
+    DYN_DYN_SZ = 0
     let p = c_new_parser(c_lex(src))
     let prog = c_parse_program(p)
     if p.err != nil {
@@ -3912,6 +4330,9 @@ fn c_compile(src) {
     }
     for im in prog[3] {
         c_import_module(im[0], im[1], im[2])
+    }
+    for ex in prog[4] {
+        c_register_extern(ex[0], ex[1], ex[2], ex[3])
     }
     let tl = prog[2]
     if not ("main" in FNS) and len(tl) == 0 {
@@ -4026,12 +4447,18 @@ fn c_compile(src) {
     if "main" in FNS {
         c_call("fn_main")
         c_emit(c_rr(137, R_RDI, R_RAX))
-        c_emit(c_sar1(R_RDI))
+        if len(EXTERN_LIBS) == 0 {
+            c_emit(c_sar1(R_RDI))
+        }
     } else {
         c_emit(c_mov_imm(R_RDI, 0))
     }
-    c_emit(c_mov_imm(R_RAX, 60))
-    c_emit(elf.syscall())
+    if len(EXTERN_LIBS) > 0 {
+        c_call("rt_exit")          # libc exit: stdio is flushed
+    } else {
+        c_emit(c_mov_imm(R_RAX, 60))
+        c_emit(elf.syscall())
+    }
 
     c_gen_runtime()
 
@@ -4052,7 +4479,27 @@ fn c_compile(src) {
         filler += byte(0)
         i += 1
     }
-    return elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(CODE) + DATA_PAD + len(DATA)) + CODE + filler + DATA
+    if len(EXTERN_LIBS) == 0 {
+        return elf.elf_headers(elf.CODE_VADDR, elf.CODE_OFF + len(CODE) + DATA_PAD + len(DATA)) + CODE + filler + DATA
+    }
+    # a dynamic executable: five program headers — text, interp, the GOT
+    # segment, PT_DYNAMIC, and the stack note
+    let coff = elf.EHDR_SIZE + 5 * elf.PHDR_SIZE
+    let end = coff + len(CODE) + DATA_PAD + len(DATA)
+    let gap = DYN_OFF - end
+    let i2 = 0
+    while i2 < gap {
+        filler += byte(0)
+        i2 += 1
+    }
+    let filesz = DYN_OFF + len(DYN_IMAGE)
+    let h = c_ehdr_ph(elf.BASE + coff, 5)
+    h += c_phdr([1, 5, 0, elf.BASE, DYN_OFF, DYN_OFF, 4096])
+    h += c_phdr([3, 4, DYN_OFF, elf.BASE + DYN_OFF, 28, 28, 1])
+    h += c_phdr([1, 6, DYN_OFF, elf.BASE + DYN_OFF, filesz - DYN_OFF, filesz - DYN_OFF, 4096])
+    h += c_phdr([2, 6, DYN_OFF + DYN_DYN_OFF, elf.BASE + DYN_OFF + DYN_DYN_OFF, DYN_DYN_SZ, DYN_DYN_SZ, 8])
+    h += c_phdr([1685382481, 6, 0, 0, 0, 0, 16])      # PT_GNU_STACK: RW
+    return h + CODE + filler + DATA + DYN_IMAGE
 }
 
 # ---------- the Archivist's seal ----------
