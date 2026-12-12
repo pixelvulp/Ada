@@ -71,12 +71,28 @@ fn c_is_ident_char(ch) {
     return c_is_ident_start(ch) or c_is_digit(ch)
 }
 
-fn c_escape(ch) {
-    if ch == "n" { return "\n" }
-    if ch == "t" { return "\t" }
-    if ch == "r" { return "\r" }
-    if ch == "0" { return "\0" }
-    return ch
+let C_LEX_SOFT = false
+
+fn c_unescape(raw) {
+    let out = ""
+    let i = 0
+    let n = len(raw)
+    while i < n {
+        let ch = raw[i]
+        if ch == "\\" and i + 1 < n {
+            let e = raw[i + 1]
+            if e == "n" { out += "\n" }
+            else if e == "t" { out += "\t" }
+            else if e == "r" { out += "\r" }
+            else if e == "0" { out += "\0" }
+            else { out += e }
+            i += 2
+            continue
+        }
+        out += ch
+        i += 1
+    }
+    return out
 }
 
 fn c_lex(src) {
@@ -109,8 +125,10 @@ fn c_lex(src) {
             let s = ""
             while i < n and src[i] != "\"" {
                 if src[i] == "\\" {
-                    if i + 1 >= n { c_die("line " + str(line) + ": unfinished escape") }
-                    s += c_escape(src[i + 1])
+                    if i + 1 >= n { c_die("line " + str(line) + ": unterminated string") }
+                    if src[i + 1] == "\n" { line += 1; i += 2; continue }
+                    s += "\\"
+                    s += src[i + 1]
                     i += 2
                     continue
                 }
@@ -128,6 +146,11 @@ fn c_lex(src) {
             while i < n and c_is_digit(src[i]) { i += 1 }
             if i + 1 < n and src[i] == "." and c_is_digit(src[i + 1]) {
                 while i < n and (c_is_digit(src[i]) or src[i] == ".") { i += 1 }
+                if C_LEX_SOFT {
+                    push(toks, {t: "bad", v: slice(src, start, i), line: line})
+                    i += 1
+                    continue
+                }
                 c_die("line " + str(line) + ": floats like " + slice(src, start, i) +
                       " are not compiled yet — the interpreter speaks them fluently")
             }
@@ -156,6 +179,11 @@ fn c_lex(src) {
            ch == "=" or ch == "<" or ch == ">" or ch == ";" or
            ch == "[" or ch == "]" or ch == "." or ch == ":" {
             push(toks, {t: "op", v: ch, line: line})
+            i += 1
+            continue
+        }
+        if C_LEX_SOFT {
+            push(toks, {t: "bad", v: ch, line: line})
             i += 1
             continue
         }
@@ -225,7 +253,7 @@ fn c_parse_program(p) {
         } else if c_at(p, "kw", "extern") {
             let line = c_next(p).line
             let lib = "libc.so.6"
-            if c_peek(p).t == "str" { lib = c_next(p).v }
+            if c_peek(p).t == "str" { lib = c_unescape(c_next(p).v) }
             if c_expect(p, "kw", "fn", "'fn' — extern declares a C function: extern fn name(a, b)") {
                 let nt = c_peek(p)
                 if c_expect(p, "ident", nil, "a function name") {
@@ -249,7 +277,7 @@ fn c_parse_program(p) {
                 if c_expect(p, "kw", "as", "'as' — name the import: import \"x.vix\" as x") {
                     let nt = c_peek(p)
                     if c_expect(p, "ident", nil, "a module name after 'as'") {
-                        push(imports, [line, pt.v, nt.v])
+                        push(imports, [line, c_unescape(pt.v), nt.v])
                     }
                 }
             }
@@ -637,6 +665,156 @@ fn c_parse_postfix(p, e) {
     return e
 }
 
+# ---------- string interpolation: "{total}" is woven at compile time ----------
+#
+# Inside a "..." string a single { weaves an expression in — the string
+# desugars to concatenation with str(...) before a single instruction is
+# emitted. The rules are Vixen's own, exactly: a literal brace is written
+# \{, an unmatched { or an empty or unparseable { } stays a literal {, the
+# inner expression is trimmed of surrounding whitespace, and every other
+# backslash escape survives raw until the literal segments are unescaped.
+
+fn c_interp_close(s, start) {
+    let depth = 1
+    let i = start
+    let n = len(s)
+    let inq = false
+    while i < n {
+        let ch = s[i]
+        if inq {
+            if ch == "\\" {
+                i += 2
+                continue
+            }
+            if ch == "\"" {
+                inq = false
+            }
+            i += 1
+            continue
+        }
+        if ch == "\"" {
+            inq = true
+            i += 1
+            continue
+        }
+        if ch == "{" {
+            depth += 1
+        } else if ch == "}" {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn c_interp_is_space(ch) {
+    return ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+}
+
+fn c_interp_expr(line, inner) {
+    C_LEX_SOFT = true
+    let toks = c_lex(inner)
+    C_LEX_SOFT = false
+    for t in toks {
+        if t.t == "bad" {
+            return nil
+        }
+    }
+    let sp = c_new_parser(toks)
+    let e = c_parse_expr(sp)
+    if sp.err != nil {
+        return nil
+    }
+    if c_peek(sp).t != "eof" {
+        return nil
+    }
+    return ["call", line, "str", [e]]
+}
+
+fn c_parse_interp(line, s) {
+    let n = len(s)
+    let has = false
+    let i = 0
+    while i < n {
+        if s[i] == "\\" {
+            i += 2
+            continue
+        }
+        if s[i] == "{" {
+            has = true
+            break
+        }
+        i += 1
+    }
+    if not has {
+        return ["str", line, c_unescape(s)]
+    }
+    let acc = nil
+    let buf = ""
+    i = 0
+    while i < n {
+        let ch = s[i]
+        if ch == "\\" {
+            if i + 1 < n {
+                if s[i + 1] == "{" {
+                    buf += "{"
+                } else {
+                    buf += "\\"
+                    buf += s[i + 1]
+                }
+                i += 2
+            } else {
+                buf += "\\"
+                i += 1
+            }
+            continue
+        }
+        if ch == "{" {
+            let close = c_interp_close(s, i + 1)
+            let done = false
+            if close > i + 1 {
+                let a = i + 1
+                let b = close
+                while a < b and c_interp_is_space(s[a]) { a += 1 }
+                while b > a and c_interp_is_space(s[b - 1]) { b -= 1 }
+                if b > a {
+                    let e = c_interp_expr(line, slice(s, a, b))
+                    if e != nil {
+                        if acc == nil {
+                            acc = ["str", line, c_unescape(buf)]
+                        } else if len(buf) > 0 {
+                            acc = ["binop", line, "+", acc, ["str", line, c_unescape(buf)]]
+                        }
+                        buf = ""
+                        acc = ["binop", line, "+", acc, e]
+                        i = close + 1
+                        done = true
+                    }
+                }
+            }
+            if not done {
+                buf += "{"
+                i += 1
+            }
+            continue
+        }
+        buf += ch
+        i += 1
+    }
+    if len(buf) > 0 or acc == nil {
+        let node = ["str", line, c_unescape(buf)]
+        if acc == nil {
+            acc = node
+        } else {
+            acc = ["binop", line, "+", acc, node]
+        }
+    }
+    return acc
+}
+
 fn c_parse_primary(p) {
     let t = c_peek(p)
     if t.t == "num" {
@@ -645,7 +823,7 @@ fn c_parse_primary(p) {
     }
     if t.t == "str" {
         c_next(p)
-        return ["str", t.line, t.v]
+        return c_parse_interp(t.line, t.v)
     }
     if c_at(p, "op", "{") {
         let line = c_next(p).line
@@ -660,7 +838,11 @@ fn c_parse_primary(p) {
                     key = ["str", kt.line, kt.v]
                 } else if kt.t == "str" or kt.t == "num" {
                     c_next(p)
-                    key = [kt.t, kt.line, kt.v]
+                    if kt.t == "str" {
+                        key = ["str", kt.line, c_unescape(kt.v)]
+                    } else {
+                        key = [kt.t, kt.line, kt.v]
+                    }
                 } else {
                     c_fail(p, "expected a map key (a name, string or number), got '" + str(kt.v) + "'")
                     return ["map", line, entries]
@@ -701,6 +883,9 @@ fn c_parse_primary(p) {
         c_next(p)
         if c_at(p, "op", "(") {
             let args = c_parse_args(p)
+            if t.v == "archive" {
+                USES_ARCHIVE = true
+            }
             return ["call", t.line, t.v, args]
         }
         return ["var", t.line, t.v]
@@ -1356,12 +1541,15 @@ let BUILTIN_NAMES = ["print", "eprint", "write", "ewrite", "exit", "len",
                      "read", "write_file", "append_file", "chmod", "exists",
                      "is_file", "is_dir", "pwd", "type", "ord", "chr",
                      "apply", "globals", "repr", "float",
-                     "peek8", "poke8", "peek64", "poke64", "cstr", "read_cstr"]
+                     "peek8", "poke8", "peek64", "poke64", "cstr", "read_cstr",
+                     "archive"]
 let CURRENT_MODULE = nil
 let IMPORTS = {}
 let FNMOD = {}
 let MODSTMTS = {}
 let IMPORTING = []
+let USES_ARCHIVE = false
+let SEALED = []
 
 fn c_gslot(name) {
     if name in GLOBALS { return GLOBALS[name] }
@@ -1406,6 +1594,7 @@ fn c_import_module(line, path, alias) {
     }
     push(IMPORTING, path)
     let src = read(path)
+    push(SEALED, [path, c_hash(src)])
     let p = c_new_parser(c_lex(src))
     let prog = c_parse_program(p)
     if p.err != nil {
@@ -1727,13 +1916,20 @@ fn c_gen_expr(e) {
             c_emit(c_mem_rr(137, R_RAX, R_R9, mi * 8))
             mi -= 1
         }
-        c_emit(c_mov_imm(R_RDI, 40))
+        if USES_ARCHIVE {
+            c_emit(c_mov_imm(R_RDI, 48))
+        } else {
+            c_emit(c_mov_imm(R_RDI, 40))
+        }
         c_call("rt_alloc")
         c_emit(c_store_imm32(R_RAX, 0, 4))
         c_emit(c_store_imm32(R_RAX, 8, mn))
         c_emit(c_store_imm32(R_RAX, 16, mn))
         c_emit(c_mem_rr(137, R_R8, R_RAX, 24))
         c_emit(c_mem_rr(137, R_R9, R_RAX, 32))
+        if USES_ARCHIVE {
+            c_emit(c_store_imm32(R_RAX, 40, 0))
+        }
         return
     }
     if kind == "list" {
@@ -1752,12 +1948,19 @@ fn c_gen_expr(e) {
             c_emit(c_mem_rr(137, R_RAX, R_R8, i * 8))
             i -= 1
         }
-        c_emit(c_mov_imm(R_RDI, 32))
+        if USES_ARCHIVE {
+            c_emit(c_mov_imm(R_RDI, 40))
+        } else {
+            c_emit(c_mov_imm(R_RDI, 32))
+        }
         c_call("rt_alloc")
         c_emit(c_store_imm32(R_RAX, 0, 3))
         c_emit(c_store_imm32(R_RAX, 8, n))
         c_emit(c_store_imm32(R_RAX, 16, n))
         c_emit(c_mem_rr(137, R_R8, R_RAX, 24))
+        if USES_ARCHIVE {
+            c_emit(c_store_imm32(R_RAX, 32, 0))
+        }
         return
     }
     if kind == "binop" {
@@ -1892,6 +2095,16 @@ fn c_gen_call(e) {
         c_call("rt_slice")
         return
     }
+    if name == "archive" {
+        if len(args) != 1 {
+            c_die("line " + str(line) + ": archive() takes 1 argument, got " + str(len(args)))
+        }
+        USES_ARCHIVE = true
+        c_gen_expr(args[0])
+        c_emit(c_rr(137, R_RDI, R_RAX))
+        c_call("rt_archive")
+        return
+    }
     let zero = {"pwd": "rt_pwd", "globals": "rt_globals"}
     if name in zero {
         if len(args) != 0 {
@@ -1943,7 +2156,7 @@ fn c_gen_call(e) {
             return
         }
         c_die("line " + str(line) + ": call to unknown function '" + name +
-              "' — compiled programs know the builtins: print eprint write ewrite exit len slice push pop int str byte floor read write_file append_file chmod exists is_file is_dir pwd type ord chr apply globals repr float peek8 poke8 peek64 poke64 cstr read_cstr, and any extern fn you declare")
+              "' — compiled programs know the builtins: print eprint write ewrite exit len slice push pop int str byte floor read write_file append_file chmod exists is_file is_dir pwd type ord chr apply globals repr float peek8 poke8 peek64 poke64 cstr read_cstr archive, and any extern fn you declare")
     }
     if len(args) != len(FNS[target][3]) {
         c_die("line " + str(line) + ": " + name + "() takes " +
@@ -2292,6 +2505,9 @@ fn c_gen_runtime() {
     c_data_add(elf.u64(0))
     c_data_add(elf.u64(0))
     c_data_add(elf.u64(0))
+    if USES_ARCHIVE {
+        c_data_add(elf.u64(0))
+    }
 
     # rt_init: mmap the arena (64MB) -> r13 = end, r14 = bump
     c_label("rt_init")
@@ -2901,13 +3117,20 @@ fn c_gen_runtime() {
     c_emit(c_mem_rr(139, R_RCX, R_RBP, -16))
     c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))
     c_emit(c_rep_movsq())
-    c_emit(c_mov_imm(R_RDI, 32))
+    if USES_ARCHIVE {
+        c_emit(c_mov_imm(R_RDI, 40))
+    } else {
+        c_emit(c_mov_imm(R_RDI, 32))
+    }
     c_call("rt_alloc")                     # list struct, preserves r11
     c_emit(c_store_imm32(R_RAX, 0, 3))
     c_emit(c_mem_rr(137, R_R11, R_RAX, 8))
     c_emit(c_mem_rr(137, R_R11, R_RAX, 16))
     c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
     c_emit(c_mem_rr(137, R_RCX, R_RAX, 24))
+    if USES_ARCHIVE {
+        c_emit(c_store_imm32(R_RAX, 32, 0))
+    }
     c_rt_epilogue()
     c_emit(c_ret())
 
@@ -3263,6 +3486,13 @@ fn c_gen_runtime() {
     c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
     let lsi_e = c_new_label("seti_err_")
     c_jcc(133, lsi_e)
+    if USES_ARCHIVE {
+        c_emit(c_cmp_mem_imm(R_RDI, 32, 0))
+        let lsi_open = c_new_label("seti_open_")
+        c_jcc(132, lsi_open)
+        c_rt_fail("this list is an archive — a sealed record of yesterday does not change")
+        c_label(lsi_open)
+    }
     c_emit(c_sar1(R_RSI))
     c_emit(c_rr(137, R_R9, R_RSI))
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))
@@ -3333,7 +3563,11 @@ fn c_gen_runtime() {
     c_jcc(133, lse)
     # list slice
     c_emit(c_rr(137, R_R8, R_RDI))
-    c_emit(c_mov_imm(R_RDI, 32))
+    if USES_ARCHIVE {
+        c_emit(c_mov_imm(R_RDI, 40))
+    } else {
+        c_emit(c_mov_imm(R_RDI, 32))
+    }
     c_call("rt_alloc")                     # struct; preserves r8-r11
     c_emit(c_rr(137, R_R12, R_RAX))
     c_emit(c_store_imm32(R_RAX, 0, 3))
@@ -3344,6 +3578,9 @@ fn c_gen_runtime() {
     c_emit(c_rm_imm(0, R_RDI, 16))
     c_call("rt_alloc")                     # items; preserves r8-r12
     c_emit(c_mem_rr(137, R_RAX, R_R12, 24))
+    if USES_ARCHIVE {
+        c_emit(c_store_imm32(R_R12, 32, 0))
+    }
     c_emit(c_rr(137, R_RDI, R_RAX))        # dst
     c_emit(c_mem_rr(139, R_RSI, R_R8, 24))
     c_emit(c_lea_midx(R_RSI, R_RSI, R_R9, 8))
@@ -3374,6 +3611,13 @@ fn c_gen_runtime() {
 
     # rt_push: rdi = list, rsi = value -> list (grows if needed)
     c_label("rt_push")
+    if USES_ARCHIVE {
+        c_emit(c_cmp_mem_imm(R_RDI, 32, 0))
+        let lpr_open = c_new_label("push_open_")
+        c_jcc(132, lpr_open)
+        c_rt_fail("this list is an archive — a sealed record of yesterday does not change")
+        c_label(lpr_open)
+    }
     c_emit(c_mem_rr(139, R_RAX, R_RDI, 8))
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 16))
     c_emit(c_rr(57, R_RAX, R_RCX))
@@ -3574,6 +3818,13 @@ fn c_gen_runtime() {
     c_emit(c_cmp_mem_imm(R_RDI, 0, 4))
     let lms_e = c_new_label("mapset_err_")
     c_jcc(133, lms_e)
+    if USES_ARCHIVE {
+        c_emit(c_cmp_mem_imm(R_RDI, 40, 0))
+        let lms_open = c_new_label("mapset_open_")
+        c_jcc(132, lms_open)
+        c_rt_fail("this map is an archive — a sealed record of yesterday does not change")
+        c_label(lms_open)
+    }
     c_emit(c_push(R_R12))
     c_emit(c_rr(137, R_R12, R_RDI))
     c_emit(c_push(R_RSI))                  # key
@@ -4231,6 +4482,13 @@ fn c_gen_runtime() {
 
     # rt_pop: rdi = list -> last item, the list shrinks by one
     c_label("rt_pop")
+    if USES_ARCHIVE {
+        c_emit(c_cmp_mem_imm(R_RDI, 32, 0))
+        let lpo_open = c_new_label("pop_open_")
+        c_jcc(132, lpo_open)
+        c_rt_fail("this list is an archive — a sealed record of yesterday does not change")
+        c_label(lpo_open)
+    }
     c_emit(c_mem_rr(139, R_RCX, R_RDI, 8))     # count
     c_emit(c_rr(133, R_RCX, R_RCX))
     let lpop0 = c_new_label("pop_empty_")
@@ -4261,6 +4519,141 @@ fn c_gen_runtime() {
     c_label("rt_globals")
     c_data_ref(R_RAX, "d_empty_map")
     c_emit(c_ret())
+
+    # ---------- archives: sealed snapshots of past states ----------
+    #
+    # These exist only in programs that call archive(): every other program
+    # carries the runtime it always carried, byte for byte. A sealed box
+    # keeps its ordinary tag (lists stay lists, maps stay maps — reading,
+    # len, for-in, printing all work unchanged); the seal lives in the
+    # widened tail of the box, and the mutation paths (setindex, mapset,
+    # push, pop) refuse to touch it.
+    if USES_ARCHIVE {
+    # rt_archive: rdi = value -> a sealed deep copy
+    c_label("rt_archive")
+    c_emit(c_rr(133, R_RDI, R_RDI))            # nil is already past
+    let lar_same = c_new_label("arc_same_")
+    c_jcc(132, lar_same)
+    c_emit(c_test_imm8(R_RDI, 1))              # odd: an int, already fixed
+    c_jcc(133, lar_same)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 2))         # strings are immutable
+    c_jcc(132, lar_same)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 3))
+    let lar_list = c_new_label("arc_list_")
+    c_jcc(132, lar_list)
+    c_emit(c_cmp_mem_imm(R_RDI, 0, 4))
+    let lar_map = c_new_label("arc_map_")
+    c_jcc(132, lar_map)
+    c_rt_fail("archive wants a number, string, list or map")
+    c_label(lar_same)
+    c_emit(c_rr(137, R_RAX, R_RDI))
+    c_emit(c_ret())
+
+    c_label(lar_list)
+    c_rt_prologue()
+    c_emit(c_push(R_RDI))                      # [rbp-8] src
+    c_emit(c_mem_rr(139, R_R8, R_RDI, 8))      # len
+    c_emit(c_rr(137, R_RDI, R_R8))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_emit(c_rm_imm(0, R_RDI, 16))
+    c_call("rt_alloc")                          # new items; preserves r8
+    c_emit(c_push(R_RAX))                       # [rbp-16] new items
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_push(R_RAX))                       # [rbp-24] i
+    let lar_ll = c_new_label("arc_lloop_")
+    let lar_ld = c_new_label("arc_ldone_")
+    c_label(lar_ll)
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -24))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(59, R_RAX, R_RCX, 8))       # cmp i, len
+    c_jcc(141, lar_ld)
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RAX, R_RAX, 24))     # items
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
+    c_emit(c_load_midx(R_RDI, R_RAX, R_RCX, 0)) # rdi = items[i]
+    c_call("rt_archive")                        # rax = sealed element
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
+    c_emit(c_mem_rr(139, R_RDX, R_RBP, -16))
+    c_emit(c_store_midx(R_RAX, R_RDX, R_RCX, 0))
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -24))
+    c_emit(c_rm_imm(0, R_RAX, 1))
+    c_emit(c_mem_rr(137, R_RAX, R_RBP, -24))    # i += 1
+    c_jmp(lar_ll)
+    c_label(lar_ld)
+    c_emit(c_mov_imm(R_RDI, 40))
+    c_call("rt_alloc")                          # sealed list box
+    c_emit(c_store_imm32(R_RAX, 0, 3))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))      # len
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 8))
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 16))     # cap = len
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -16))
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 24))     # items
+    c_emit(c_store_imm32(R_RAX, 32, 1))         # sealed
+    c_rt_epilogue()
+    c_emit(c_ret())
+
+    c_label(lar_map)
+    c_rt_prologue()
+    c_emit(c_push(R_RDI))                       # [rbp-8] src
+    c_emit(c_mem_rr(139, R_R8, R_RDI, 8))       # count
+    c_emit(c_rr(137, R_RDI, R_R8))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_call("rt_alloc")                          # new keys; preserves r8
+    c_emit(c_push(R_RAX))                       # [rbp-16] new keys
+    c_emit(c_mem_rr(139, R_R8, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_R8, R_R8, 8))        # count again
+    c_emit(c_rr(137, R_RDI, R_R8))
+    c_emit(c_shl_imm(R_RDI, 3))
+    c_call("rt_alloc")                          # new vals
+    c_emit(c_push(R_RAX))                       # [rbp-24] new vals
+    c_emit(c_mov_imm(R_RAX, 0))
+    c_emit(c_push(R_RAX))                       # [rbp-32] i
+    let lar_ml = c_new_label("arc_mloop_")
+    let lar_md = c_new_label("arc_mdone_")
+    c_label(lar_ml)
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -32))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(59, R_RAX, R_RCX, 8))       # cmp i, count
+    c_jcc(141, lar_md)
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RAX, R_RAX, 24))     # keys
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -32))
+    c_emit(c_load_midx(R_RDI, R_RAX, R_RCX, 0)) # key (a string: shared)
+    c_call("rt_archive")
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -32))
+    c_emit(c_mem_rr(139, R_RDX, R_RBP, -16))
+    c_emit(c_store_midx(R_RAX, R_RDX, R_RCX, 0))
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RAX, R_RAX, 32))     # vals
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -32))
+    c_emit(c_load_midx(R_RDI, R_RAX, R_RCX, 0)) # value: sealed deeply
+    c_call("rt_archive")
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -32))
+    c_emit(c_mem_rr(139, R_RDX, R_RBP, -24))
+    c_emit(c_store_midx(R_RAX, R_RDX, R_RCX, 0))
+    c_emit(c_mem_rr(139, R_RAX, R_RBP, -32))
+    c_emit(c_rm_imm(0, R_RAX, 1))
+    c_emit(c_mem_rr(137, R_RAX, R_RBP, -32))    # i += 1
+    c_jmp(lar_ml)
+    c_label(lar_md)
+    c_emit(c_mov_imm(R_RDI, 48))
+    c_call("rt_alloc")                          # sealed map box
+    c_emit(c_store_imm32(R_RAX, 0, 4))
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_RCX, R_RCX, 8))      # count
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 8))
+    c_emit(c_mem_rr(139, R_R8, R_RBP, -8))
+    c_emit(c_mem_rr(139, R_R8, R_R8, 16))
+    c_emit(c_mem_rr(137, R_R8, R_RAX, 16))      # the map's spare count
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -16))
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 24))     # keys
+    c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
+    c_emit(c_mem_rr(137, R_RCX, R_RAX, 32))     # vals
+    c_emit(c_store_imm32(R_RAX, 40, 1))         # sealed
+    c_rt_epilogue()
+    c_emit(c_ret())
+    }
 
     # rt_chmod: rdi = path string, rsi = encoded mode -> nil
     c_label("rt_chmod")
@@ -4310,6 +4703,7 @@ fn c_compile(src) {
     FNMOD = {}
     EXTERN_LIBS = {}
     EXTERN_USED = {}
+    USES_ARCHIVE = false
     GFIX = []
     GOT_VADDR = {}
     DYN_IMAGE = ""
@@ -4522,7 +4916,7 @@ fn c_hash(text) {
 
 fn c_manifest(src_path, src, out_path, image) {
     let lines = [
-        "# ada manifest — the Archivist's record of this build",
+        "# ada manifest v1 — the Archivist's record of this build",
         "source: " + src_path,
         "source-hash: " + c_hash(src),
         "output: " + out_path,
@@ -4531,6 +4925,12 @@ fn c_manifest(src_path, src, out_path, image) {
         "keeper: the Archivist of Better Yesterdays",
         "motto: yesterday is not rewritten"
     ]
+    if len(SEALED) > 0 {
+        push(lines, "seals:")
+        for d in SEALED {
+            push(lines, "  - " + d[0] + " sealed " + d[1])
+        }
+    }
     let text = ""
     for l in lines {
         text += l + "\n"
@@ -4560,6 +4960,7 @@ if len(args) >= 2 {
         VIXEN_COMPAT = true
     }
     let src = read(pos[0])
+    SEALED = []
     let image = c_compile(src)
     write_file(pos[1], image)
     chmod(pos[1], 493)   # 0755

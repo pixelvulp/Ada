@@ -242,4 +242,172 @@ r = run(V + shadow + " " + TMP + "/shadow-bin")
 assert(r.code == 1 and (contains(r.err, "is a builtin") or contains(r.err, "expected a function name")),
     "ada c: an extern cannot shadow a builtin")
 
+# ---------- string interpolation: woven at compile time ----------
+#
+# The vendored interpreter weaves braces in THIS file's strings exactly as
+# it weaves them anywhere, so every test source spells its braces through
+# chr(123) / chr(125) and only ever hands c_parse_interp raw brace text.
+
+let OB = chr(123)
+let CB = chr(125)
+
+let node = ada.c_parse_interp(1, "n: " + OB + "x}")
+assert(node[0] == "binop" and node[2] == "+", "ada interp: a braced string desugars to concatenation")
+assert(node[3][0] == "str" and node[3][2] == "n: ", "ada interp: the literal part survives")
+assert(node[4][0] == "call" and node[4][2] == "str" and node[4][3][0][0] == "var",
+    "ada interp: the expression is woven through str()")
+
+node = ada.c_parse_interp(1, OB + " x " + CB)
+assert(node[0] == "binop" and node[3][2] == "" and node[4][3][0][2] == "x",
+    "ada interp: the inside is trimmed")
+
+node = ada.c_parse_interp(1, "\\" + OB + "x}")
+assert(node[0] == "str" and node[2] == OB + "x" + CB, "ada interp: a backslash keeps a brace literal")
+
+node = ada.c_parse_interp(1, OB + "x")
+assert(node[0] == "str" and node[2] == OB + "x", "ada interp: an unclosed brace stays literal")
+
+node = ada.c_parse_interp(1, OB + CB)
+assert(node[0] == "str" and node[2] == "{}", "ada interp: empty braces stay literal")
+
+node = ada.c_parse_interp(1, OB + " 1 + " + CB)
+assert(node[0] == "str" and node[2] == "{ 1 + }", "ada interp: an unparseable inside stays literal")
+
+node = ada.c_parse_interp(1, OB + OB + "x}" + CB)
+assert(node[0] == "binop" and node[3][3][2] == "{" and node[3][4][0] == "call" and
+       node[4][0] == "str" and node[4][2] == "}",
+    "ada interp: doubled braces fall back, the inner weave survives")
+
+node = ada.c_parse_interp(1, OB + "x" + CB + "\\n!")
+assert(node[0] == "binop" and node[4][0] == "str" and node[4][2] == "\n!",
+    "ada interp: escapes in the trailing literal still unescape")
+
+let interp_src = compile_ada("interp.ada", join([
+    "fn main() {",
+    "    let who = \"archivist\"",
+    "    let n = 6",
+    "    let m = {shelf: 3}",
+    "    print(\"" + OB + "who} counted " + OB + "n * 7} shelves\")",
+    "    print(\"a \\" + OB + "literal} brace\")",
+    "    print(\"m.shelf is " + OB + "m.shelf}\")",
+    "}"
+], "\n"))
+r = run(V + interp_src + " " + TMP + "/interp-bin")
+assert(r.code == 0, "ada interp: compiles")
+r = run(TMP + "/interp-bin")
+assert(r.code == 0 and trim(r.out) == "archivist counted 42 shelves\na " + OB + "literal} brace\nm.shelf is 3",
+    "ada interp: woven at compile time, literal braces kept")
+
+# ---------- archives: sealed snapshots as first-class values ----------
+
+let arch = compile_ada("arch.ada", join([
+    "fn main() {",
+    "    let a = [1, 2, 3]",
+    "    let s = archive(a)",
+    "    a[0] = 99",
+    "    push(a, 4)",
+    "    if s[0] == 1 and len(s) == 3 and s[2] == 3 {",
+    "        print(\"snapshot holds\")",
+    "    }",
+    "    let m = {name: \"fox\", legs: 4}",
+    "    let sm = archive(m)",
+    "    m.legs = 5",
+    "    if sm.legs == 4 and sm.name == \"fox\" {",
+    "        print(\"map snapshot holds\")",
+    "    }",
+    "    let nested = [[1, 2], [3, 4]]",
+    "    let sn = archive(nested)",
+    "    nested[0][0] = 77",
+    "    if sn[0][0] == 1 {",
+    "        print(\"deep snapshot holds\")",
+    "    }",
+    "    for k in sm {",
+    "        print(\"key\", k)",
+    "    }",
+    "}"
+], "\n"))
+r = run(V + arch + " " + TMP + "/arch-bin")
+assert(r.code == 0, "ada archive: compiles")
+r = run(TMP + "/arch-bin")
+assert(r.code == 0 and contains(r.out, "snapshot holds") and contains(r.out, "map snapshot holds"),
+    "ada archive: originals may change, snapshots keep yesterday")
+assert(contains(r.out, "deep snapshot holds"), "ada archive: the freeze goes all the way down")
+assert(contains(r.out, "key name") and contains(r.out, "key legs"),
+    "ada archive: a sealed map iterates like any map")
+
+# the seal refuses every road back into the past
+let sealed_index = compile_ada("sealed_index.ada", join([
+    "fn main() {",
+    "    let s = archive([1, 2])",
+    "    s[0] = 9",
+    "}"
+], "\n"))
+r = run(V + sealed_index + " " + TMP + "/sealed-index-bin")
+assert(r.code == 0, "ada archive: sealed index compiles")
+r = run(TMP + "/sealed-index-bin")
+assert(r.code == 1 and contains(r.err, "sealed record of yesterday"),
+    "ada archive: writing into a sealed list is refused")
+
+let sealed_map = compile_ada("sealed_map.ada", join([
+    "fn main() {",
+    "    let sm = archive({x: 1})",
+    "    sm.x = 2",
+    "}"
+], "\n"))
+r = run(V + sealed_map + " " + TMP + "/sealed-map-bin")
+assert(r.code == 0, "ada archive: sealed map compiles")
+r = run(TMP + "/sealed-map-bin")
+assert(r.code == 1 and contains(r.err, "sealed record of yesterday"),
+    "ada archive: writing into a sealed map is refused")
+
+let sealed_push = compile_ada("sealed_push.ada", join([
+    "fn main() {",
+    "    let s = archive([1])",
+    "    push(s, 2)",
+    "}"
+], "\n"))
+r = run(V + sealed_push + " " + TMP + "/sealed-push-bin")
+assert(r.code == 0, "ada archive: sealed push compiles")
+r = run(TMP + "/sealed-push-bin")
+assert(r.code == 1 and contains(r.err, "sealed record of yesterday"),
+    "ada archive: pushing into a seal is refused")
+
+let sealed_pop = compile_ada("sealed_pop.ada", join([
+    "fn main() {",
+    "    let s = archive([1])",
+    "    pop(s)",
+    "}"
+], "\n"))
+r = run(V + sealed_pop + " " + TMP + "/sealed-pop-bin")
+assert(r.code == 0, "ada archive: sealed pop compiles")
+r = run(TMP + "/sealed-pop-bin")
+assert(r.code == 1 and contains(r.err, "sealed record of yesterday"),
+    "ada archive: popping a seal is refused")
+
+# ---------- manifest v1: dependency seals ----------
+
+let dep_mod = compile_ada("dep.ada", "let rate = 7\n\nfn double(n) {\n    return n * rate\n}\n")
+let depmain = compile_ada("depmain.ada", join([
+    "import \"tests/.ada_tmp/dep.ada\" as dep",
+    "",
+    "fn main() {",
+    "    print(dep.double(3))",
+    "}"
+], "\n"))
+r = run(V + depmain + " " + TMP + "/dep-bin --manifest")
+assert(r.code == 0 and is_file(TMP + "/dep-bin.manifest"), "ada manifest v1: build with import")
+r = run(TMP + "/dep-bin")
+assert(r.code == 0 and trim(r.out) == "21", "ada manifest v1: the import runs")
+let man = read(TMP + "/dep-bin.manifest")
+assert(contains(man, "ada manifest v1"), "ada manifest v1: the version is on the record")
+assert(contains(man, "seals:"), "ada manifest v1: the seals section exists")
+assert(contains(man, "tests/.ada_tmp/dep.ada sealed"), "ada manifest v1: the import is sealed")
+assert(contains(man, "source-hash:"), "ada manifest v1: the source keeps its own hash")
+
+r = run(V + hello + " " + TMP + "/solo-bin --manifest")
+assert(r.code == 0, "ada manifest v1: solo build compiles")
+man = read(TMP + "/solo-bin.manifest")
+assert(contains(man, "source-hash:") and not contains(man, "seals:"),
+    "ada manifest v1: a build with no imports carries no seals section")
+
 print("ada: all tests passed")
