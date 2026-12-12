@@ -14,6 +14,9 @@ jobs:
         run: |
           make test
           make examples
+      - name: Self-hosting check
+        run: |
+          make selfhost
       - name: Manifest seal check
         run: |
           ./ada examples/hello.ada build/manifest-check --manifest

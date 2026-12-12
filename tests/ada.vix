@@ -127,4 +127,48 @@ assert(r.code == 0, "ada e2e: ledger compiles")
 r = run(TMP + "/ledger-bin")
 assert(r.code == 0 and trim(r.out) == "ledger balances", "ada e2e: mut/set/elif run natively")
 
+# ---------- Vixen compatibility: a .vix record is honored as written ----------
+
+let vixprog = compile_ada("ledger.vix", join([
+    "fn main() {",
+    "    let total = 0",
+    "    let i = 0",
+    "    while i < 3 {",
+    "        total += 10",
+    "        i += 1",
+    "    }",
+    "    let box = {name: \"fox\", legs: 4}",
+    "    box.tail = \"long\"",
+    "    box.legs += 1",
+    "    for k in box { }",
+    "    if total == 30 and box.legs == 5 {",
+    "        print(\"vixen record honored\")",
+    "    } else {",
+    "        print(\"record lost\")",
+    "    }",
+    "}"
+], "\n"))
+r = run(V + vixprog + " " + TMP + "/vix-bin")
+assert(r.code == 0, "ada e2e: a .vix record compiles as written")
+r = run(TMP + "/vix-bin")
+assert(r.code == 0 and trim(r.out) == "vixen record honored", "ada e2e: plain assignment runs under .vix")
+
+r = run(V + "--vixen " + vixprog + " " + TMP + "/vix-bin2")
+assert(r.code == 0, "ada e2e: --vixen forces the same acceptance")
+
+# the law still holds for Ada's own dialect, even with a .vix record nearby
+r = run(V + rewrite + " " + TMP + "/rewrite-bin3 --vixen")
+assert(r.code == 0, "ada e2e: --vixen accepts the record Vixen wrote")
+
+# parser-level: VIXEN_COMPAT flips the refusal into an amendment
+ada.VIXEN_COMPAT = true
+prog = parse_of("fn main() {\n    let x = 1\n    x = 2\n    x += 3\n}\n")
+body = prog[1][0][4]
+assert(body[1][0] == "assign" and body[1][2] == "x", "ada vixen: plain x = e is an amendment")
+assert(body[2][3][0] == "binop" and body[2][3][2] == "+", "ada vixen: plain x += e desugars")
+ada.VIXEN_COMPAT = false
+badp = ada.c_new_parser(ada.c_lex("fn main() {\n    let x = 1\n    x = 2\n}\n"))
+badprog = ada.c_parse_program(badp)
+assert(badp.err != nil, "ada vixen: the law returns when the flag is lowered")
+
 print("ada: all tests passed")

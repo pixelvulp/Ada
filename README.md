@@ -6,19 +6,25 @@ Ada is a programming language with one conviction: **yesterday is not rewritten.
 
 She is a full stand-alone language — own syntax, own compiler, own repo — built
 to replace C for the kind of programs you actually write: tools, scripts,
-compilers, everything Vixen can do and more. Her compiler is written in Vixen
-and compiles Ada source straight to **native x86-64 Linux ELF**. No C in the
-loop, no runtime, no dependencies.
+compilers, everything Vixen can do and more. Her compiler compiles Ada source
+straight to **native x86-64 Linux ELF**, and she is **self-hosted**: `./ada`
+compiles her own compiler, byte-identical, with no other language in the loop
+after the one-time bootstrap. No C in the loop, no runtime, no dependencies.
 
 ```
 $ make
 cc -O2 ... -o vixen vendor/vixen/vixen.c -lm     # bootstrap: one cc, once
-./vixen vendor/vixen/compile.vix ada.vix ada     # Vixen compiles Ada
+./ada ada.vix ada                                # Ada compiles Ada
 $ ./ada examples/hello.ada hello
 ada: archived examples/hello.ada -> hello (9104 bytes)
 $ ./hello
 hello from ada — the Archivist remembers
 ```
+
+Ada is **100% compatible with Vixen**: any Vixen program in the compiled core
+compiles and runs identically under `./ada program.vix program` — the
+Archivist accepts a Vixen record *as it was written*, plain assignment and
+all. Ada's own dialect (`.ada`) keeps the law below.
 
 ## The charter
 
@@ -58,6 +64,13 @@ hello from ada — the Archivist remembers
    what was refused, why, and what to do instead. `elif` is a keyword. `#`
    and `//` are both comments.
 
+5. **The Archivist honors the past as it was written.** A `.vix` source is a
+   Vixen record: plain assignment (`x = e`, `x += e`) compiles exactly as
+   Vixen spells it, and every Vixen program in the compiled core runs
+   identically under Ada. She does not rewrite yesterday — she *files* it.
+   The law of clause 1 applies to Ada's own dialect, the `.ada` record (or
+   force it anywhere with `--vixen` for Vixen semantics on any source).
+
 ## The language, briefly
 
 ```ada
@@ -87,11 +100,16 @@ The syntax is Vixen's shape with the Archivist's law:
 
 | Vixen                        | Ada                              |
 | ---------------------------- | -------------------------------- |
-| `let x = 1` then `x = 2`     | `let x = 1` then `set x = 2` is a parse error; use `mut` + `set` |
+| `let x = 1` then `x = 2`     | in `.vix`: accepted as written — in `.ada`: refused; use `mut` + `set` |
 | `else if`                    | `elif` (both accepted)           |
 | `x[0] = v`, `x.f = v`        | same — contents stay amendable   |
 | `#` comments                 | `#` and `//` both work           |
 | errors from the interpreter  | errors from the Archivist (`ada: line N: ...`) |
+
+```sh
+./ada program.vix program    # a Vixen record: 100% compatible
+./ada program.ada program    # Ada's own dialect: the law holds
+```
 
 Everything else — functions, lists, maps, strings, `for`/`in`, `while`,
 `and`/`or`/`not`, `print`, file I/O — is there, compiled to the same
@@ -101,26 +119,30 @@ over one runtime shape; a value is a value.
 ## Building
 
 ```sh
-make            # builds ./ada — the native compiler
-make test       # full suite: lexer, parser, seals, refusals, end-to-end
+make            # builds ./ada — self-hosted: Ada compiles Ada
+make test       # full suite: lexer, parser, seals, refusals, e2e, Vixen records
 make examples   # compile and run every example
+make selfhost   # prove the loop: ada2 and ada3, byte-identical
+make bootstrap  # cold start: the one cc step builds the seed compiler
 make clean
 ```
 
-Bootstrap is one `cc` command. `vendor/vixen/` carries a pinned, verbatim
-copy of the Vixen interpreter and compiler used for that single step — see
-[vendor/vixen/PROVENANCE.md](vendor/vixen/PROVENANCE.md). Everything after
-bootstrap is Ada compiling Ada's world. When `./ada ada.vix ada2` produces a
-working compiler, `vendor/` retires and Ada stands fully on her own feet.
+`vendor/vixen/` carries a pinned, verbatim copy of the Vixen interpreter and
+compiler used for exactly one step — the cold start, one `cc` command (see
+[vendor/vixen/PROVENANCE.md](vendor/vixen/PROVENANCE.md)). From then on Ada
+compiles herself: `./ada ada.vix ada` rebuilds the compiler, and `./ada
+ada.vix ada2` followed by `./ada2 ada.vix ada3` produces byte-identical
+binaries — the Archivist's records agree with themselves. `vendor/` exists
+only to wake her the first time; every build after that is Ada's own work.
 
 ## Roadmap
 
-- **Self-hosting** — `./ada ada.vix ada2` byte-identical: the moment Ada
-  compiles herself, C is out of the story entirely.
-- **Maps & dot access** — maps as first-class records with `box.field` reads.
+- ~~**Self-hosting**~~ — **done.** `./ada ada.vix ada2` works, and `ada2`
+  compiles `ada.vix` into a byte-identical `ada3`: the fixpoint holds, C is
+  out of the story after the one-time bootstrap.
 - **String interpolation** — `"total: {total}"` at compile time.
-- **Imports & archives** — `import` in Ada source; archives (snapshots of
-  past states) as first-class values, per the charter.
+- **Archives** — snapshots of past states as first-class values, per the
+  charter.
 - **Manifest v1** — dependency seals: a manifest that remembers not just the
   source but every record that went into the build.
 
@@ -129,7 +151,9 @@ working compiler, `vendor/` retires and Ada stands fully on her own feet.
 `make test` runs the suite on the vendored interpreter and drives every
 end-to-end check through `./ada` — the same binary you will use. The suite
 covers the lexer, the parser (including the three refusal cases), the seal
-hash, manifest writing, and native compile-and-run of real programs.
+hash, manifest writing, Vixen compatibility (plain assignment honored in
+`.vix`, the law holding in `.ada`), and native compile-and-run of real
+programs.
 
 ## License
 
