@@ -410,4 +410,52 @@ man = read(TMP + "/solo-bin.manifest")
 assert(contains(man, "source-hash:") and not contains(man, "seals:"),
     "ada manifest v1: a build with no imports carries no seals section")
 
+# ---------- str() renders like the interpreter ----------
+
+let strmain = compile_ada("strv.ada", join([
+    "fn nest(v, n) {",
+    "    if n == 0 { return v }",
+    "    return [nest(v, n - 1)]",
+    "}",
+    "fn main() {",
+    "    print(str([1, 2]))",
+    "    print(str([]))",
+    "    print(str(nil))",
+    "    print(str(" + OB + "\"k\": 7" + CB + "))",
+    "    print(str([\"a\", nil]))",
+    "    print(str([[1], [2]]))",
+    "    print(str([\"q\\\"b\"]))",
+    "    print(str([chr(1)]))",
+    "    print(str(nest([1], 60)))",
+    "}"
+], "\n"))
+r = run(V + strmain + " " + TMP + "/strv-bin")
+assert(r.code == 0, "ada strv: compiles")
+r = run(TMP + "/strv-bin")
+let bs = chr(92)
+let expect = join([
+    "[1, 2]",
+    "[]",
+    "nil",
+    OB + "\"k\": 7" + CB,
+    "[\"a\", nil]",
+    "[[1], [2]]",
+    "[\"q" + bs + "\"b\"]",
+    "[\"" + bs + "u0001\"]"
+], "\n")
+assert(r.code == 0 and contains(r.out, expect), "ada strv: containers render like the interpreter")
+let dots = ""
+let di = 0
+while di < 51 {
+    dots = dots + "["
+    di = di + 1
+}
+dots = dots + "..."
+di = 0
+while di < 51 {
+    dots = dots + "]"
+    di = di + 1
+}
+assert(contains(r.out, dots), "ada strv: a cycle renders as ... at the depth cap")
+
 print("ada: all tests passed")
