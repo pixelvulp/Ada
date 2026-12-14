@@ -247,11 +247,13 @@ only to wake her the first time; every build after that is Ada's own work.
 - ~~**Manifest v1**~~ — **done.** `--manifest` adds a `seals:` section to
   the sidecar: every import that went into the build, each with its own
   hash, transitive imports included.
-- **Rendering values as text** — Vixen renders a list as `[1, 2]`, a map
-  as `{"x": 1}`, and bools as `true`/`false` inside `str()` and `print()`;
-  Ada prints containers directly but `str()` of a container and the
-  textual form of bools still need the printer's rendering captured into
-  strings.
+- ~~**Rendering values as text**~~ — **done.** `str()` of a list, a map or
+  nil speaks the interpreter's tongue: `[1, 2]`, `{"k": v}`, `nil`, nested
+  values, strings inside containers quoted and escaped (`\n`, `\t`, `\\`,
+  `\u00xx`), and a cycle renders as `...` past fifty decks. One convention
+  stays compiled-core: a bool renders `1` or `0`, as in every compiled
+  program since the seed — the interpreter's `true`/`false` would need a
+  new value tag, and the records say no.
 - **Floats, bitwise ops, function pointers** — the interpreter speaks
   them; the compiler does not yet.
 

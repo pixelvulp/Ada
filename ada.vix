@@ -731,6 +731,7 @@ fn c_interp_expr(line, inner) {
     if c_peek(sp).t != "eof" {
         return nil
     }
+    USES_STRV = true
     return ["call", line, "str", [e]]
 }
 
@@ -885,6 +886,9 @@ fn c_parse_primary(p) {
             let args = c_parse_args(p)
             if t.v == "archive" {
                 USES_ARCHIVE = true
+            }
+            if t.v == "str" {
+                USES_STRV = true
             }
             return ["call", t.line, t.v, args]
         }
@@ -1549,6 +1553,7 @@ let FNMOD = {}
 let MODSTMTS = {}
 let IMPORTING = []
 let USES_ARCHIVE = false
+let USES_STRV = false
 let SEALED = []
 
 fn c_gslot(name) {
@@ -2113,7 +2118,7 @@ fn c_gen_call(e) {
         c_call(zero[name])
         return
     }
-    let one = {"len": "rt_len", "int": "rt_int", "str": "rt_str",
+    let one = {"len": "rt_len", "int": "rt_int", "str": "rt_strv",
                "byte": "rt_byte", "read": "rt_read",
                "type": "rt_type", "ord": "rt_ord", "chr": "rt_chr",
                "exists": "rt_exists", "is_file": "rt_is_file", "is_dir": "rt_is_dir",
@@ -4687,6 +4692,310 @@ fn c_gen_runtime() {
         c_emit(c_mov_imm(R_RAX, 60))
         c_emit(elf.syscall())
     }
+
+    # ---------- str(): render any value as text, like the interpreter ----------
+    #
+    # rt_strv is value_repr: lists as "[a, b]", maps as "{\"k\": v}", nil as
+    # "nil", and strings inside containers quoted and escaped the way the
+    # interpreter's sb_quoted does — \\n \\t \\r \\0 \\e \\" \\\\ and \u00xx for
+    # control bytes. Top-level strings stay raw. Recursion is capped at 50
+    # like the interpreter's, so a cycle renders as "...". Ints (and bools,
+    # which are ints here as in every compiled core) render through rt_str.
+    # rt_str keeps yesterday's bytes; the str builtin routes here only in
+    # programs that call str at all, so untouched programs stay identical.
+    if USES_STRV {
+        # rt_mkstr: rdi = bytes, rsi = length -> rax = a new string box
+        c_label("rt_mkstr")
+        c_emit(c_rr(137, R_R10, R_RDI))         # buf (rt_alloc preserves r10)
+        c_emit(c_rr(137, R_R11, R_RSI))         # length (and r11)
+        c_emit(c_rr(137, R_RDI, R_RSI))
+        c_emit(c_rm_imm(0, R_RDI, 16))          # header + bytes; rt_alloc aligns
+        c_call("rt_alloc")
+        c_emit(c_store_imm32(R_RAX, 0, 2))
+        c_emit(c_mem_rr(137, R_R11, R_RAX, 8))  # length
+        c_emit(c_mem_rr(141, R_RDI, R_RAX, 16)) # dst = the box's payload
+        c_emit(c_rr(137, R_RSI, R_R10))         # src = the packed bytes
+        c_emit(c_rr(137, R_RCX, R_R11))         # count
+        c_emit(c_cld())
+        c_emit(c_rep_movsb())
+        c_emit(c_ret())
+
+        # rs_quote: rdi = string -> rax = quoted, escaped (repr)
+        c_label("rs_quote")
+        c_emit(c_push(R_RBP))
+        c_emit(c_push(R_RBX))
+        c_emit(c_rr(137, R_RBP, R_RSP))         # [rbp] = saved rbx
+        c_emit(c_push(R_RDI))                   # [rbp-8] the string
+        c_emit(c_mov_imm(R_RAX, 34))            # '"'
+        c_emit_mkstr(R_RAX, 1)
+        c_emit(c_rr(137, R_RBX, R_RAX))         # acc
+        c_emit(c_mem_rr(139, R_R8, R_RBP, -8))
+        c_emit(c_mov_imm(R_R9, 0))
+        let qloop = c_new_label("sq_loop_")
+        let qend = c_new_label("sq_end_")
+        let qapp = c_new_label("sq_app_")
+        let q_bslash = c_new_label("sq_bs_")
+        let q_quot = c_new_label("sq_qt_")
+        let q_n = c_new_label("sq_n_")
+        let q_t = c_new_label("sq_t_")
+        let q_r = c_new_label("sq_r_")
+        let q_0 = c_new_label("sq_0_")
+        let q_e = c_new_label("sq_e_")
+        let q_u = c_new_label("sq_u_")
+        c_label(qloop)
+        c_emit(c_mem_rr(139, R_RCX, R_R8, 8))   # length
+        c_emit(c_rr(57, R_R9, R_RCX))
+        c_jcc(141, qend)
+        c_emit(c_load_zx8_midx(R_RDX, R_R8, R_R9, 16))
+        c_emit(c_cmp8_imm8(R_RDX, 92))          # backslash
+        c_jcc(132, q_bslash)
+        c_emit(c_cmp8_imm8(R_RDX, 34))          # quote
+        c_jcc(132, q_quot)
+        c_emit(c_cmp8_imm8(R_RDX, 10))
+        c_jcc(132, q_n)
+        c_emit(c_cmp8_imm8(R_RDX, 9))
+        c_jcc(132, q_t)
+        c_emit(c_cmp8_imm8(R_RDX, 13))
+        c_jcc(132, q_r)
+        c_emit(c_cmp8_imm8(R_RDX, 0))
+        c_jcc(132, q_0)
+        c_emit(c_cmp8_imm8(R_RDX, 27))          # escape
+        c_jcc(132, q_e)
+        c_emit(c_cmp8_imm8(R_RDX, 32))
+        c_jcc(130, q_u)                         # below space: \u00xx
+        c_emit(c_cmp8_imm8(R_RDX, 127))         # DEL
+        c_jcc(132, q_u)
+        c_emit(c_rr(137, R_RAX, R_RDX))         # a plain character, raw
+        c_emit_mkstr(R_RAX, 1)
+        c_jmp(qapp)
+        c_label(q_bslash)
+        c_emit(c_mov_imm(R_RAX, 23644))         # \\\\
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_quot)
+        c_emit(c_mov_imm(R_RAX, 8796))          # \\\"
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_n)
+        c_emit(c_mov_imm(R_RAX, 28252))         # \\n
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_t)
+        c_emit(c_mov_imm(R_RAX, 29788))         # \\t
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_r)
+        c_emit(c_mov_imm(R_RAX, 29276))         # \\r
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_0)
+        c_emit(c_mov_imm(R_RAX, 12380))         # \\0
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_e)
+        c_emit(c_mov_imm(R_RAX, 25948))         # \\e
+        c_emit_mkstr(R_RAX, 2)
+        c_jmp(qapp)
+        c_label(q_u)
+        c_emit(c_mov_imm(R_RAX, 808482140))     # \\u00
+        let q_hx1 = c_new_label("sq_hx1_")
+        let q_hx2 = c_new_label("sq_hx2_")
+        c_emit(c_rr(137, R_RCX, R_RDX))
+        c_emit(c_b(72))                         # shr rcx, 4
+        c_emit(c_b(193))
+        c_emit(c_b(233))
+        c_emit(c_b(4))
+        c_emit(c_rm_imm(0, R_RCX, 48))          # nibble -> hex digit
+        c_emit(c_rm_imm(7, R_RCX, 57))
+        c_jcc(134, q_hx1)
+        c_emit(c_rm_imm(0, R_RCX, 39))
+        c_label(q_hx1)
+        c_emit(c_shl_imm(R_RCX, 32))
+        c_emit(c_rr(9, R_RAX, R_RCX))
+        c_emit(c_rr(137, R_RCX, R_RDX))
+        c_emit(c_rm_imm(4, R_RCX, 15))          # and rcx, 15
+        c_emit(c_rm_imm(0, R_RCX, 48))
+        c_emit(c_rm_imm(7, R_RCX, 57))
+        c_jcc(134, q_hx2)
+        c_emit(c_rm_imm(0, R_RCX, 39))
+        c_label(q_hx2)
+        c_emit(c_shl_imm(R_RCX, 40))
+        c_emit(c_rr(9, R_RAX, R_RCX))
+        c_emit_mkstr(R_RAX, 6)
+        c_label(qapp)
+        c_emit_append()
+        c_emit(c_rm_imm(0, R_R9, 1))
+        c_jmp(qloop)
+        c_label(qend)
+        c_emit(c_mov_imm(R_RAX, 34))            # the closing '"'
+        c_emit_mkstr(R_RAX, 1)
+        c_emit_append()
+        c_emit(c_rr(137, R_RAX, R_RBX))
+        c_emit(c_rm_imm(0, R_RSP, 8))
+        c_emit(c_pop(R_RBX))
+        c_emit(c_pop(R_RBP))
+        c_emit(c_ret())
+
+        # rs_elem: rdi = value, rsi = depth -> rax = its repr form
+        c_label("rs_elem")
+        c_emit(c_rm_imm(7, R_RSI, 50))          # the cap bites scalars too
+        c_jcc(143, "rs_dots")
+        c_emit(c_rr(133, R_RDI, R_RDI))
+        let rse_nil = c_new_label("rse_nil_")
+        c_jcc(132, rse_nil)
+        c_emit(c_test_imm8(R_RDI, 1))
+        c_jcc(133, "rt_str")                    # an int (bool included)
+        c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+        c_jcc(132, "rs_quote")                  # a string: quoted, escaped
+        c_jmp("rs_repr")                        # a list or map
+        c_label(rse_nil)                        # rt_str answers in rdi, not rax
+        c_data_ref(R_RAX, "d_nil")
+        c_emit(c_ret())
+
+        # rs_dots: the depth cap — a cycle renders as "..."
+        c_label("rs_dots")
+        c_emit(c_mov_imm(R_RAX, 3026478))
+        c_emit_mkstr(R_RAX, 3)
+        c_emit(c_ret())
+
+        # rs_repr: rdi = value, rsi = depth -> rax = its str() form
+        c_label("rs_repr")
+        c_emit(c_rm_imm(7, R_RSI, 50))          # cmp depth, 50
+        c_jcc(143, "rs_dots")
+        let rsv_nil = c_new_label("rsv_nil_")
+        c_emit(c_rr(133, R_RDI, R_RDI))
+        c_jcc(132, rsv_nil)
+        c_emit(c_test_imm8(R_RDI, 1))
+        c_jcc(133, "rt_str")                    # int / bool
+        c_emit(c_cmp_mem_imm(R_RDI, 0, 2))
+        let rsv_raw = c_new_label("rsv_raw_")
+        c_jcc(132, rsv_raw)                     # a top-level string stays raw
+        c_emit(c_cmp_mem_imm(R_RDI, 0, 4))
+        c_jcc(132, "rs_map")
+        # a list: "[e1, e2, ...]"
+        c_emit(c_push(R_RBP))
+        c_emit(c_push(R_RBX))
+        c_emit(c_rr(137, R_RBP, R_RSP))
+        c_emit(c_push(R_RDI))                   # [rbp-8] the list
+        c_emit(c_push(R_RSI))                   # [rbp-16] depth
+        c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+        c_emit(c_mem_rr(139, R_RCX, R_RAX, 8))  # length
+        c_emit(c_push(R_RCX))                   # [rbp-24]
+        c_emit(c_mov_imm(R_RAX, 91))            # '['
+        c_emit_mkstr(R_RAX, 1)
+        c_emit(c_rr(137, R_RBX, R_RAX))
+        c_emit(c_mem_rr(139, R_R8, R_RBP, -8))
+        c_emit(c_mem_rr(139, R_R8, R_R8, 24))   # items
+        c_emit(c_mov_imm(R_R9, 0))
+        let slloop = c_new_label("sv_ll_")
+        let slend = c_new_label("sv_le_")
+        let slnosep = c_new_label("sv_ln_")
+        c_label(slloop)
+        c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
+        c_emit(c_rr(57, R_R9, R_RCX))
+        c_jcc(141, slend)
+        c_emit(c_rr(133, R_R9, R_R9))
+        c_jcc(132, slnosep)
+        c_emit(c_mov_imm(R_RAX, 8236))          # ", "
+        c_emit_mkstr(R_RAX, 2)
+        c_emit_append()
+        c_label(slnosep)
+        c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))
+        c_emit(c_load(R_RSI, -16))
+        c_emit(c_rm_imm(0, R_RSI, 1))
+        c_emit(c_push(R_R8))
+        c_emit(c_push(R_R9))
+        c_call("rs_elem")
+        c_emit(c_pop(R_R9))
+        c_emit(c_pop(R_R8))
+        c_emit_append()
+        c_emit(c_rm_imm(0, R_R9, 1))
+        c_jmp(slloop)
+        c_label(slend)
+        c_emit(c_mov_imm(R_RAX, 93))            # ']'
+        c_emit_mkstr(R_RAX, 1)
+        c_emit_append()
+        c_emit(c_rr(137, R_RAX, R_RBX))
+        c_emit(c_rm_imm(0, R_RSP, 24))
+        c_emit(c_pop(R_RBX))
+        c_emit(c_pop(R_RBP))
+        c_emit(c_ret())
+        # a map: "{\"k\": v, ...}"
+        c_label("rs_map")
+        c_emit(c_push(R_RBP))
+        c_emit(c_push(R_RBX))
+        c_emit(c_rr(137, R_RBP, R_RSP))
+        c_emit(c_push(R_RDI))                   # [rbp-8] the map
+        c_emit(c_push(R_RSI))                   # [rbp-16] depth
+        c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+        c_emit(c_mem_rr(139, R_RCX, R_RAX, 8))  # count
+        c_emit(c_push(R_RCX))                   # [rbp-24]
+        c_emit(c_mov_imm(R_RAX, 123))           # '{'
+        c_emit_mkstr(R_RAX, 1)
+        c_emit(c_rr(137, R_RBX, R_RAX))
+        c_emit(c_mem_rr(139, R_R8, R_RBP, -8))
+        c_emit(c_mem_rr(139, R_R8, R_R8, 24))   # keys
+        c_emit(c_mov_imm(R_R9, 0))
+        let smloop = c_new_label("sv_ml_")
+        let smend = c_new_label("sv_me_")
+        let smnosep = c_new_label("sv_mn_")
+        c_label(smloop)
+        c_emit(c_mem_rr(139, R_RCX, R_RBP, -24))
+        c_emit(c_rr(57, R_R9, R_RCX))
+        c_jcc(141, smend)
+        c_emit(c_rr(133, R_R9, R_R9))
+        c_jcc(132, smnosep)
+        c_emit(c_mov_imm(R_RAX, 8236))          # ", "
+        c_emit_mkstr(R_RAX, 2)
+        c_emit_append()
+        c_label(smnosep)
+        c_emit(c_load_midx(R_RDI, R_R8, R_R9, 0))   # the key, repr form
+        c_emit(c_load(R_RSI, -16))
+        c_emit(c_rm_imm(0, R_RSI, 1))
+        c_emit(c_push(R_R8))
+        c_emit(c_push(R_R9))
+        c_call("rs_elem")
+        c_emit(c_pop(R_R9))
+        c_emit(c_pop(R_R8))
+        c_emit_append()
+        c_emit(c_mov_imm(R_RAX, 8250))          # ": "
+        c_emit_mkstr(R_RAX, 2)
+        c_emit_append()
+        c_emit(c_mem_rr(139, R_RAX, R_RBP, -8))
+        c_emit(c_mem_rr(139, R_R11, R_RAX, 32)) # vals — reloaded: r11 is scratch
+        c_emit(c_load_midx(R_RDI, R_R11, R_R9, 0))
+        c_emit(c_load(R_RSI, -16))
+        c_emit(c_rm_imm(0, R_RSI, 1))
+        c_emit(c_push(R_R8))
+        c_emit(c_push(R_R9))
+        c_call("rs_elem")
+        c_emit(c_pop(R_R9))
+        c_emit(c_pop(R_R8))
+        c_emit_append()
+        c_emit(c_rm_imm(0, R_R9, 1))
+        c_jmp(smloop)
+        c_label(smend)
+        c_emit(c_mov_imm(R_RAX, 125))           # '}'
+        c_emit_mkstr(R_RAX, 1)
+        c_emit_append()
+        c_emit(c_rr(137, R_RAX, R_RBX))
+        c_emit(c_rm_imm(0, R_RSP, 24))
+        c_emit(c_pop(R_RBX))
+        c_emit(c_pop(R_RBP))
+        c_emit(c_ret())
+
+        c_label(rsv_nil)                        # rt_str answers in rdi, not rax
+        c_data_ref(R_RAX, "d_nil")
+        c_emit(c_ret())
+        c_label(rsv_raw)
+        c_emit(c_rr(137, R_RAX, R_RDI))
+        c_emit(c_ret())
+
+        # rt_strv: the str builtin's entry — rsi is undefined at the call
+        c_label("rt_strv")
+        c_emit(c_xor32(R_RSI, R_RSI))           # depth 0
+        c_jmp("rs_repr")
+    }
 }
 
 fn c_rt_bool_result() {
@@ -4694,6 +5003,24 @@ fn c_rt_bool_result() {
     c_emit(c_shl1(R_RAX))
     c_emit(c_rm_imm(1, R_RAX, 1))
     c_emit(c_ret())
+}
+
+# rt_strv building blocks: the piece is packed bytes in rax; c_emit_mkstr
+# turns it into a string box, c_emit_append folds it into the accumulator
+# living in rbx. r8/r9/r10/r11 survive both helpers.
+fn c_emit_mkstr(reg, nbytes) {
+    c_emit(c_push(reg))
+    c_emit(c_rr(137, R_RDI, R_RSP))
+    c_emit(c_mov_imm(R_RSI, nbytes))
+    c_call("rt_mkstr")
+    c_emit(c_pop(R_RCX))
+}
+
+fn c_emit_append() {
+    c_emit(c_rr(137, R_RSI, R_RAX))     # the piece
+    c_emit(c_rr(137, R_RDI, R_RBX))     # the accumulator
+    c_call("rt_concat")
+    c_emit(c_rr(137, R_RBX, R_RAX))
 }
 
 # ---------- pipeline ----------
@@ -4704,6 +5031,7 @@ fn c_compile(src) {
     EXTERN_LIBS = {}
     EXTERN_USED = {}
     USES_ARCHIVE = false
+    USES_STRV = false
     GFIX = []
     GOT_VADDR = {}
     DYN_IMAGE = ""

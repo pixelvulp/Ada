@@ -54,6 +54,7 @@ examples: ada
 	./ada examples/shelf.ada build/shelf
 	./build/shelf | grep -q "the seal remembers 3 records, the shelf holds 4"
 	./build/shelf | grep -q "yesterday keeps letters where today keeps postcards"
+	./build/shelf | grep -qF 'the whole shelf: ["postcards"'
 	./ada examples/ffi.ada build/ffi
 	./build/ffi | grep -q "c says: 20 + 22 = 42"
 	@echo "ada: examples compiled and ran"
